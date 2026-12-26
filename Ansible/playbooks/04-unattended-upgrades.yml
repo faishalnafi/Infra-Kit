@@ -1,0 +1,202 @@
+---
+- name: Stage 4 | Enable Automatic Security Updates (Unattended Upgrades)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # Set true jika ingin server reboot otomatis saat security update butuh reboot
+    auto_reboot_on_security_update: false
+    auto_reboot_time: "03:00"
+
+  tasks:
+    # ==================================================================
+    # 1. DEBIAN FAMILY (Debian, Ubuntu, Linux Mint, Pop!_OS)
+    # ==================================================================
+    - name: Debian Family | Install unattended-upgrades
+      ansible.builtin.apt:
+        name: unattended-upgrades
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: Debian Family | Configure /etc/apt/apt.conf.d/20auto-upgrades
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        mode: "0644"
+        content: |
+          // Managed by Ansible (Infra-Kit)
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+          APT::Periodic::AutocleanInterval "7";
+      when: ansible_os_family == "Debian"
+
+    - name: Debian Family | Configure /etc/apt/apt.conf.d/51infra-kit-unattended-upgrades
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/51infra-kit-unattended-upgrades
+        mode: "0644"
+        content: |
+          // Managed by Ansible (Infra-Kit)
+          Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+          Unattended-Upgrade::Remove-Unused-Dependencies "true";
+          Unattended-Upgrade::Automatic-Reboot "{{ 'true' if auto_reboot_on_security_update else 'false' }}";
+          Unattended-Upgrade::Automatic-Reboot-Time "{{ auto_reboot_time }}";
+      when: ansible_os_family == "Debian"
+
+    - name: Debian Family | Test apt-config for periodic unattended upgrades
+      ansible.builtin.shell: "apt-config dump | grep -E 'APT::Periodic::(Update-Package-Lists|Unattended-Upgrade)'"
+      when: ansible_os_family == "Debian"
+      register: deb_uup_test
+      changed_when: false
+
+    - name: Debian Family | Assert unattended-upgrades is enabled
+      ansible.builtin.assert:
+        that:
+          - "'APT::Periodic::Update-Package-Lists \"1\";' in deb_uup_test.stdout"
+          - "'APT::Periodic::Unattended-Upgrade \"1\";' in deb_uup_test.stdout"
+        fail_msg: "GAGAL: Unattended upgrades belum aktif di Debian/Ubuntu."
+        success_msg: "SUKSES: Unattended upgrades aktif di Debian/Ubuntu."
+      when: ansible_os_family == "Debian"
+
+    # ==================================================================
+    # 2. REDHAT FAMILY (RHEL, Rocky, AlmaLinux, CentOS, Fedora)
+    # ==================================================================
+    - name: RedHat Family (dnf) | Install dnf-automatic
+      ansible.builtin.dnf:
+        name: dnf-automatic
+        state: present
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_pkg_mgr == "dnf"
+
+    - name: RedHat Family (dnf) | Configure /etc/dnf/automatic.conf for security updates
+      ansible.builtin.lineinfile:
+        path: /etc/dnf/automatic.conf
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+      loop:
+        - { regexp: '^#?\s*upgrade_type\s*=', line: 'upgrade_type = security' }
+        - { regexp: '^#?\s*apply_updates\s*=', line: 'apply_updates = yes' }
+        - { regexp: '^#?\s*emit_via\s*=', line: 'emit_via = stdio' }
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_pkg_mgr == "dnf"
+
+    - name: RedHat Family (dnf) | Enable and start dnf-automatic.timer
+      ansible.builtin.systemd:
+        name: dnf-automatic.timer
+        enabled: true
+        state: started
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_pkg_mgr == "dnf"
+
+    - name: RedHat Family (dnf) | Verify dnf-automatic.timer is active
+      ansible.builtin.command: systemctl is-active dnf-automatic.timer
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_pkg_mgr == "dnf"
+      register: rhel_dnf_timer_test
+      changed_when: false
+
+    - name: RedHat Family (yum) | Install yum-cron
+      ansible.builtin.yum:
+        name: yum-cron
+        state: present
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_pkg_mgr == "yum"
+
+    - name: RedHat Family (yum) | Configure /etc/yum/yum-cron.conf for security updates
+      ansible.builtin.lineinfile:
+        path: /etc/yum/yum-cron.conf
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+      loop:
+        - { regexp: '^#?\s*update_cmd\s*=', line: 'update_cmd = security' }
+        - { regexp: '^#?\s*apply_updates\s*=', line: 'apply_updates = yes' }
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_pkg_mgr == "yum"
+
+    - name: RedHat Family (yum) | Enable and start yum-cron service
+      ansible.builtin.service:
+        name: yum-cron
+        enabled: true
+        state: started
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_pkg_mgr == "yum"
+
+    # ==================================================================
+    # 3. SUSE FAMILY (SLES, openSUSE)
+    # ==================================================================
+    - name: SUSE Family | Create systemd service for daily security patches
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/infra-kit-security-update.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Infra-Kit Daily Security Patch (zypper)
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/sh -c 'zypper --non-interactive refresh && zypper --non-interactive patch --category security'
+      when: ansible_os_family == "Suse"
+
+    - name: SUSE Family | Create systemd timer for daily security patches
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/infra-kit-security-update.timer
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Run Infra-Kit Daily Security Patch
+
+          [Timer]
+          OnCalendar=daily
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+      when: ansible_os_family == "Suse"
+
+    - name: SUSE Family | Enable and start security update timer
+      ansible.builtin.systemd:
+        name: infra-kit-security-update.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: ansible_os_family == "Suse"
+
+    # ==================================================================
+    # 4. ALPINE FAMILY
+    # ==================================================================
+    - name: Alpine Family | Create daily security upgrade script in /etc/periodic/daily
+      ansible.builtin.copy:
+        dest: /etc/periodic/daily/infra-kit-security-update
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          apk update && apk upgrade --no-cache
+      when: ansible_os_family == "Alpine"
+
+    - name: Alpine Family | Ensure crond is enabled and running
+      ansible.builtin.service:
+        name: crond
+        enabled: true
+        state: started
+      when: ansible_os_family == "Alpine"
+
+    # ==================================================================
+    # 5. FEEDBACK RINGKASAN DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Self-Test Summary | Display Unattended Upgrades status in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[UNATTENDED-UPGRADES] Host       : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[UNATTENDED-UPGRADES] AutoReboot : {{ auto_reboot_on_security_update }}"
+          - "[UNATTENDED-UPGRADES] Detail     : {{ deb_uup_test.stdout_lines if ansible_os_family == 'Debian' else ('dnf-automatic.timer: ' ~ (rhel_dnf_timer_test.stdout | default('yum-cron active')) if ansible_os_family == 'RedHat' else ('Timer/Cron aktif' if ansible_os_family in ['Suse', 'Alpine'] else 'Rolling release (manual update recommended)')) }}"
+          - "=================================================================="
