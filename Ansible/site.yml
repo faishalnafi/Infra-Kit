@@ -1,0 +1,22 @@
+---
+# Master Playbook (Standar Korporasi)
+# Menjalankan seluruh tahapan secara berurutan:
+# 1. Update sistem operasi (seluruh family induk Linux)
+# 2. Konfigurasi zona waktu WIB, manajemen user, dan hardening SSH
+#
+# Untuk menjalankan terpisah, panggil langsung file di folder playbooks/.
+
+- name: Stage 1 | Update Linux Servers (All Major Families)
+  ansible.builtin.import_playbook: playbooks/01-update-linux.yml
+
+- name: Stage 2 | System Configuration & Hardening (Timezone, Users, SSH)
+  ansible.builtin.import_playbook: playbooks/02-system-hardening.yml
+
+- name: Stage 3 | Install & Configure Fail2ban (Crucial Ports)
+  ansible.builtin.import_playbook: playbooks/03-fail2ban.yml
+
+- name: Stage 4 | Enable Automatic Security Updates (Unattended Upgrades)
+  ansible.builtin.import_playbook: playbooks/04-unattended-upgrades.yml
+
+- name: Stage 5 | Install Monitoring & Diagnostic Tools (All Linux Families)
+  ansible.builtin.import_playbook: playbooks/05-install-monitoring-tools.yml
