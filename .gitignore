@@ -3,3 +3,26 @@
 Ansible/inventory.ini
 *.retry
 AGENTS.md
+
+# Terraform / OpenTofu state, cache, and sensitive variable files
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Environment secrets and private keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
