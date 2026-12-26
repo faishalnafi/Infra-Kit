@@ -1,0 +1,178 @@
+---
+- name: Stage 16 | Enforce Mandatory Access Control (SELinux / AppArmor)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    mac_selinux_mode: "enforcing"
+    mac_selinux_policy: "targeted"
+    mac_ssh_port: 20022
+    # Opsional: daftar path profil AppArmor tambahan untuk dipaksa enforce
+    mac_apparmor_enforce_profiles: []
+
+  tasks:
+    # ==================================================================
+    # 1. REDHAT FAMILY -> SELINUX ENFORCING (TANPA PAKSA REBOOT)
+    # ==================================================================
+    - name: RedHat Family | Install SELinux management utilities
+      ansible.builtin.package:
+        name:
+          - policycoreutils
+          - "{{ 'policycoreutils-python-utils' if ansible_pkg_mgr == 'dnf' else 'policycoreutils-python' }}"
+        state: present
+      when: ansible_os_family == "RedHat"
+      failed_when: false
+
+    - name: RedHat Family | Ensure SSH custom port {{ mac_ssh_port }} is labeled ssh_port_t in SELinux
+      ansible.builtin.shell: |
+        if command -v semanage >/dev/null 2>&1; then
+          semanage port -l | grep -qE "ssh_port_t.*\b{{ mac_ssh_port }}\b" || semanage port -a -t ssh_port_t -p tcp {{ mac_ssh_port }}
+        fi
+      when: ansible_os_family == "RedHat"
+      changed_when: false
+      failed_when: false
+
+    - name: RedHat Family | Check current SELinux runtime status
+      ansible.builtin.command: getenforce
+      when: ansible_os_family == "RedHat"
+      register: selinux_runtime
+      changed_when: false
+      failed_when: false
+
+    - name: RedHat Family | Check if /etc/selinux/config exists
+      ansible.builtin.stat:
+        path: /etc/selinux/config
+      when: ansible_os_family == "RedHat"
+      register: selinux_cfg_stat
+
+    - name: RedHat Family | Set SELINUX={{ mac_selinux_mode }} and SELINUXTYPE={{ mac_selinux_policy }} in /etc/selinux/config
+      ansible.builtin.lineinfile:
+        path: /etc/selinux/config
+        regexp: "^{{ item.key }}="
+        line: "{{ item.key }}={{ item.value }}"
+      loop:
+        - { key: "SELINUX", value: "{{ mac_selinux_mode }}" }
+        - { key: "SELINUXTYPE", value: "{{ mac_selinux_policy }}" }
+      when:
+        - ansible_os_family == "RedHat"
+        - selinux_cfg_stat.stat.exists | default(false)
+
+    - name: RedHat Family | Switch SELinux from Permissive to Enforcing at runtime without reboot
+      ansible.builtin.command: setenforce 1
+      when:
+        - ansible_os_family == "RedHat"
+        - (selinux_runtime.stdout | default('') | trim) == "Permissive"
+        - mac_selinux_mode == "enforcing"
+      changed_when: true
+
+    - name: RedHat Family | Re-check SELinux runtime status after enforcement
+      ansible.builtin.command: getenforce
+      when: ansible_os_family == "RedHat"
+      register: selinux_after
+      changed_when: false
+      failed_when: false
+
+    # ==================================================================
+    # 2. DEBIAN & SUSE FAMILIES -> APPARMOR
+    # ==================================================================
+    - name: Debian Family | Install AppArmor packages
+      ansible.builtin.apt:
+        name:
+          - apparmor
+          - apparmor-utils
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: SUSE Family | Install AppArmor packages via zypper
+      ansible.builtin.command: zypper --non-interactive install -y apparmor-parser apparmor-utils
+      when: ansible_os_family == "Suse"
+      register: suse_aa_install
+      changed_when: "'Nothing to do.' not in suse_aa_install.stdout"
+      failed_when: false
+
+    - name: Check if AppArmor kernel module is enabled
+      ansible.builtin.slurp:
+        src: /sys/module/apparmor/parameters/enabled
+      register: apparmor_kernel_param
+      failed_when: false
+
+    - name: Set AppArmor kernel availability fact
+      ansible.builtin.set_fact:
+        apparmor_kernel_enabled: "{{ (apparmor_kernel_param.content | default('') | b64decode | trim) == 'Y' }}"
+
+    - name: Debian & SUSE Families | Enable and start apparmor service when kernel supports it
+      ansible.builtin.service:
+        name: apparmor
+        enabled: true
+        state: started
+      when:
+        - ansible_os_family in ["Debian", "Suse"]
+        - apparmor_kernel_enabled | bool
+
+    - name: Enforce optional custom AppArmor profiles if specified
+      ansible.builtin.command: "aa-enforce {{ item }}"
+      loop: "{{ mac_apparmor_enforce_profiles }}"
+      when:
+        - ansible_os_family in ["Debian", "Suse"]
+        - apparmor_kernel_enabled | bool
+        - mac_apparmor_enforce_profiles | length > 0
+      changed_when: true
+
+    - name: Debian & SUSE Families | Query aa-status
+      ansible.builtin.command: aa-status
+      when:
+        - ansible_os_family in ["Debian", "Suse"]
+        - apparmor_kernel_enabled | bool
+      register: apparmor_status_cmd
+      changed_when: false
+      failed_when: false
+
+    # ==================================================================
+    # 3. ARCHLINUX / ALPINE / GENTOO -> INSPEKSI LSM AKTIF
+    # ==================================================================
+    - name: Check active kernel LSM list (/sys/kernel/security/lsm)
+      ansible.builtin.slurp:
+        src: /sys/kernel/security/lsm
+      register: kernel_lsm_file
+      failed_when: false
+
+    - name: Decode active kernel LSM string
+      ansible.builtin.set_fact:
+        active_kernel_lsm: "{{ (kernel_lsm_file.content | default('') | b64decode | trim) or 'tidak tersedia' }}"
+
+    # ==================================================================
+    # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test | Assert SELinux is Enforcing on RedHat (when not previously Disabled)
+      ansible.builtin.assert:
+        that:
+          - "(selinux_after.stdout | default('') | trim) == 'Enforcing'"
+        fail_msg: "GAGAL: SELinux saat ini '{{ selinux_after.stdout | default('unknown') | trim }}', bukan Enforcing."
+        success_msg: "SUKSES: SELinux aktif dalam mode Enforcing."
+      when:
+        - ansible_os_family == "RedHat"
+        - (selinux_runtime.stdout | default('') | trim) in ["Permissive", "Enforcing"]
+
+    - name: Test | Assert AppArmor is active and loaded on Debian/SUSE when supported by kernel
+      ansible.builtin.assert:
+        that:
+          - "apparmor_status_cmd.rc == 0"
+          - "'apparmor module is loaded.' in apparmor_status_cmd.stdout"
+        fail_msg: "GAGAL: AppArmor belum termuat dengan benar! Output: {{ apparmor_status_cmd.stdout | default('') }}"
+        success_msg: "SUKSES: AppArmor aktif dan profil termuat."
+      when:
+        - ansible_os_family in ["Debian", "Suse"]
+        - apparmor_kernel_enabled | bool
+
+    - name: Self-Test Summary | Display MAC (SELinux / AppArmor) report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[MAC REPORT] Host         : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[MAC REPORT] Kernel LSMs  : {{ active_kernel_lsm }}"
+          - "[MAC REPORT] Engine       : {{ 'SELinux' if ansible_os_family == 'RedHat' else ('AppArmor' if ansible_os_family in ['Debian', 'Suse'] else 'Generic LSM Check') }}"
+          - "[MAC REPORT] Status       : {{ ('SELinux runtime=' ~ (selinux_after.stdout | default('unknown') | trim) ~ ' (config=' ~ mac_selinux_mode ~ ')' ~ (' — PERLU REBOOT TERJADWAL karena sebelumnya Disabled' if (selinux_runtime.stdout | default('') | trim) == 'Disabled' else '')) if ansible_os_family == 'RedHat' else (('AppArmor AKTIF (' ~ (apparmor_status_cmd.stdout_lines[0] | default('loaded')) ~ ')') if (ansible_os_family in ['Debian', 'Suse'] and (apparmor_kernel_enabled | bool)) else 'Modul MAC belum aktif di kernel saat ini (tidak memaksa reboot)') }}"
+          - "=================================================================="
