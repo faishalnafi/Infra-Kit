@@ -1,0 +1,324 @@
+---
+- name: Stage 2 | Timezone (WIB), User Management & SSH Hardening
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    target_timezone: "Asia/Jakarta"
+    ssh_target_port: 20022
+    primary_user: "nafi"
+    # Catatan: Jangan hardcode password di repo! Gunakan ansible-vault atau pass via -e "primary_user_password=..."
+    primary_user_password: ""
+    # Daftar pengecualian: user yang diizinkan login (selain nafi, user lain dalam daftar ini tidak akan dibuat jika belum ada, dan tidak akan dihapus/dikunci jika sudah ada)
+    allowed_login_users:
+      - nafi
+      - siadmin
+      - hiadmin
+      - diadmin
+      - niadmin
+      - meadmin
+    # Opsional: isi dengan public key jika ingin langsung menanam SSH key untuk user nafi
+    # primary_user_ssh_pubkey: "ssh-ed25519 AAAA... nafi@workstation"
+    primary_user_ssh_pubkey: ""
+
+  tasks:
+    # ==================================================================
+    # 1. ATUR ZONA WAKTU KE WIB (Asia/Jakarta)
+    # ==================================================================
+    - name: Ensure tzdata package is installed (needed for timezone info)
+      ansible.builtin.package:
+        name: tzdata
+        state: present
+
+    - name: Set timezone to Asia/Jakarta using timedatectl (systemd)
+      ansible.builtin.command: "timedatectl set-timezone {{ target_timezone }}"
+      when: ansible_service_mgr == "systemd"
+      register: timedatectl_set
+      changed_when: false
+
+    - name: Set timezone symlink for non-systemd systems (e.g. Alpine)
+      ansible.builtin.file:
+        src: "/usr/share/zoneinfo/{{ target_timezone }}"
+        dest: /etc/localtime
+        state: link
+        force: true
+      when: ansible_service_mgr != "systemd"
+
+    - name: Write /etc/timezone on Debian/Alpine if applicable
+      ansible.builtin.copy:
+        content: "{{ target_timezone }}\n"
+        dest: /etc/timezone
+        mode: "0644"
+      when: ansible_os_family in ["Debian", "Alpine"]
+
+    # ==================================================================
+    # 2. BUAT USER 'nafi', SET PASSWORD & MASUKKAN KE GRUP SUDO
+    # ==================================================================
+    - name: Ensure sudo package is installed
+      ansible.builtin.package:
+        name: sudo
+        state: present
+
+    - name: Determine sudo group name for current OS family
+      ansible.builtin.set_fact:
+        sudo_group_name: "{{ 'sudo' if ansible_os_family == 'Debian' else 'wheel' }}"
+
+    - name: Ensure sudo/wheel group exists and is enabled in /etc/sudoers
+      ansible.builtin.group:
+        name: "{{ sudo_group_name }}"
+        state: present
+
+    - name: Ensure wheel group has sudo privileges on non-Debian systems
+      ansible.builtin.lineinfile:
+        path: /etc/sudoers
+        regexp: '^#?\s*%wheel\s+ALL=\(ALL(:ALL)?\)\s+ALL'
+        line: '%wheel ALL=(ALL:ALL) ALL'
+        validate: 'visudo -cf %s'
+      when: sudo_group_name == "wheel"
+
+    - name: Ensure primary_user_password is provided (via -e or ansible-vault)
+      ansible.builtin.assert:
+        that:
+          - primary_user_password is defined
+          - primary_user_password | length > 0
+        fail_msg: "Set primary_user_password via ansible-vault atau -e 'primary_user_password=...' sebelum menjalankan playbook."
+
+    - name: Create user '{{ primary_user }}' with password and add to '{{ sudo_group_name }}' group
+      ansible.builtin.user:
+        name: "{{ primary_user }}"
+        password: "{{ primary_user_password | password_hash('sha512') }}"
+        groups: "{{ sudo_group_name }}"
+        append: true
+        shell: /bin/bash
+        create_home: true
+        state: present
+      no_log: true
+
+    - name: Deploy SSH public key for '{{ primary_user }}' if provided
+      ansible.builtin.authorized_key:
+        user: "{{ primary_user }}"
+        key: "{{ primary_user_ssh_pubkey }}"
+        state: present
+      when: primary_user_ssh_pubkey | length > 0
+
+    # ==================================================================
+    # 3. DISABLE AKSES LOGIN SELAIN WHITELIST (TERMASUK ROOT & ADMIN)
+    # ==================================================================
+    - name: Inspect /etc/passwd for all existing accounts
+      ansible.builtin.getent:
+        database: passwd
+
+    - name: Collect existing allowed users and human/admin users to lock
+      ansible.builtin.shell: |
+        awk -F: '{
+          user=$1; uid=$3; shell=$7;
+          if (uid == 0 || (uid >= 1000 && uid < 65534)) {
+            print user
+          }
+        }' /etc/passwd
+      register: interactive_users_raw
+      changed_when: false
+
+    - name: Compute existing allowed users and users to disable
+      ansible.builtin.set_fact:
+        existing_allowed_users: >-
+          {{
+            getent_passwd.keys() | select('in', allowed_login_users) | list
+          }}
+        users_to_disable: >-
+          {{
+            interactive_users_raw.stdout_lines
+            | reject('in', allowed_login_users)
+            | list
+          }}
+
+    - name: Lock root password (keep shell intact for sudo/system services)
+      ansible.builtin.user:
+        name: root
+        password_lock: true
+      when: "'root' in users_to_disable"
+
+    - name: Lock password and disable interactive shell for non-whitelisted human/admin users
+      ansible.builtin.user:
+        name: "{{ item }}"
+        password_lock: true
+        shell: /sbin/nologin
+      loop: "{{ users_to_disable | reject('equalto', 'root') | list }}"
+      when: (users_to_disable | reject('equalto', 'root') | list) | length > 0
+
+    # ==================================================================
+    # 4. KONFIGURASI SSH: KEY-FIRST / FALLBACK PASSWORD & MIGRASI PORT 20022
+    # ==================================================================
+    - name: RedHat Family | Allow SSH port {{ ssh_target_port }} in SELinux if semanage exists
+      ansible.builtin.shell: |
+        if command -v semanage >/dev/null 2>&1; then
+          semanage port -l | grep -qE "ssh_port_t.*\b{{ ssh_target_port }}\b" || semanage port -a -t ssh_port_t -p tcp {{ ssh_target_port }}
+        fi
+      when: ansible_os_family == "RedHat"
+      changed_when: false
+
+    - name: Allow SSH port {{ ssh_target_port }}/tcp in firewalld or ufw if active
+      ansible.builtin.shell: |
+        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+          firewall-cmd --permanent --add-port={{ ssh_target_port }}/tcp
+          firewall-cmd --reload
+        fi
+        if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+          ufw allow {{ ssh_target_port }}/tcp
+        fi
+      changed_when: false
+
+    # --- Tahap 4A: Aktifkan port 20022 (bersama 22 sementara jika koneksi awal masih di 22) ---
+    - name: Phase 1 | Enable SSH port {{ ssh_target_port }} (keep 22 temporarily if connected via 22)
+      ansible.builtin.blockinfile:
+        path: /etc/ssh/sshd_config
+        marker: "# {mark} ANSIBLE MANAGED BLOCK - INFRA-KIT HARDENING"
+        insertbefore: BOF
+        validate: "sshd -t -f %s"
+        block: |
+          {% if (ansible_port | default(22) | int) != (ssh_target_port | int) %}
+          Port 22
+          {% endif %}
+          Port {{ ssh_target_port }}
+          PermitRootLogin no
+          PubkeyAuthentication yes
+          PasswordAuthentication yes
+          KbdInteractiveAuthentication yes
+          PermitEmptyPasswords no
+          AllowUsers {{ existing_allowed_users | join(' ') }}
+
+    - name: Phase 1 | Restart SSH service to listen on port {{ ssh_target_port }}
+      ansible.builtin.service:
+        name: "{{ 'ssh' if ansible_os_family == 'Debian' else 'sshd' }}"
+        state: restarted
+
+    - name: Phase 1 | Test if SSH port {{ ssh_target_port }} is reachable from control node
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host | default(inventory_hostname) }}"
+        port: "{{ ssh_target_port }}"
+        state: started
+        timeout: 15
+      delegate_to: localhost
+      become: false
+
+    - name: Phase 1 | Feedback - Port {{ ssh_target_port }} is reachable
+      ansible.builtin.debug:
+        msg: "[SSH PORT TEST 1] SUKSES: Port {{ ssh_target_port }} aktif dan BERHASIL diakses di {{ ansible_host | default(inventory_hostname) }}."
+
+    # --- Tahap 4B: Pindah koneksi ke 20022, hapus semua konfigurasi port 22, restart & verifikasi ---
+    - name: Phase 2 | Switch Ansible connection to port {{ ssh_target_port }}
+      ansible.builtin.set_fact:
+        ansible_port: "{{ ssh_target_port }}"
+
+    - name: Phase 2 | Remove all default Port 22 lines from /etc/ssh/sshd_config
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?\s*Port\s+22\b'
+        state: absent
+
+    - name: Phase 2 | Remove Port 22 lines from /etc/ssh/sshd_config.d/*.conf if present
+      ansible.builtin.shell: |
+        if [ -d /etc/ssh/sshd_config.d ]; then
+          find /etc/ssh/sshd_config.d -maxdepth 1 -type f -name '*.conf' -exec sed -i -E '/^\s*#?\s*Port\s+22\b/d' {} +
+        fi
+      changed_when: false
+
+    - name: Phase 2 | Set final SSH hardening block with ONLY port {{ ssh_target_port }}
+      ansible.builtin.blockinfile:
+        path: /etc/ssh/sshd_config
+        marker: "# {mark} ANSIBLE MANAGED BLOCK - INFRA-KIT HARDENING"
+        insertbefore: BOF
+        validate: "sshd -t -f %s"
+        block: |
+          Port {{ ssh_target_port }}
+          PermitRootLogin no
+          PubkeyAuthentication yes
+          PasswordAuthentication yes
+          KbdInteractiveAuthentication yes
+          PermitEmptyPasswords no
+          AllowUsers {{ existing_allowed_users | join(' ') }}
+
+    - name: Phase 2 | Restart SSH service after removing port 22
+      ansible.builtin.service:
+        name: "{{ 'ssh' if ansible_os_family == 'Debian' else 'sshd' }}"
+        state: restarted
+
+    - name: Phase 2 | Test that default port 22 is NO LONGER accessible
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host | default(inventory_hostname) }}"
+        port: 22
+        state: stopped
+        timeout: 10
+      delegate_to: localhost
+      become: false
+      register: port22_closed_check
+
+    - name: Phase 2 | Feedback - Port 22 is closed and unreachable
+      ansible.builtin.debug:
+        msg: "[SSH PORT TEST 2] SUKSES: Semua konfigurasi port 22 telah dihapus dan port 22 terbukti TIDAK DAPAT diakses."
+
+    # ==================================================================
+    # 5. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test 1 | Verify current system timezone is WIB (Asia/Jakarta)
+      ansible.builtin.command: date +"%Z %z"
+      register: test_timezone
+      changed_when: false
+
+    - name: Test 1 | Assert timezone is WIB (+0700)
+      ansible.builtin.assert:
+        that:
+          - "'WIB' in test_timezone.stdout or '+0700' in test_timezone.stdout"
+        fail_msg: "GAGAL: Timezone saat ini '{{ test_timezone.stdout }}', bukan WIB (+0700)."
+        success_msg: "SUKSES: Timezone aktif adalah {{ test_timezone.stdout }} ({{ target_timezone }})."
+
+    - name: Test 2 | Verify user '{{ primary_user }}' exists and belongs to '{{ sudo_group_name }}'
+      ansible.builtin.command: "id {{ primary_user }}"
+      register: test_user_id
+      changed_when: false
+
+    - name: Test 2 | Assert user '{{ primary_user }}' is in '{{ sudo_group_name }}'
+      ansible.builtin.assert:
+        that:
+          - "sudo_group_name in test_user_id.stdout"
+        fail_msg: "GAGAL: User {{ primary_user }} belum masuk grup {{ sudo_group_name }} ({{ test_user_id.stdout }})."
+        success_msg: "SUKSES: {{ test_user_id.stdout }}"
+
+    - name: Test 3 | Validate SSH effective configuration via sshd -T
+      ansible.builtin.shell: "sshd -T | grep -E '^(port|permitrootlogin|pubkeyauthentication|passwordauthentication|allowusers) '"
+      register: test_sshd_effective
+      changed_when: false
+
+    - name: Test 3 | Assert SSH hardening rules and port {{ ssh_target_port }} are active
+      ansible.builtin.assert:
+        that:
+          - "'port ' ~ (ssh_target_port | string) in test_sshd_effective.stdout"
+          - "'port 22' not in test_sshd_effective.stdout_lines"
+          - "'permitrootlogin no' in test_sshd_effective.stdout"
+          - "'pubkeyauthentication yes' in test_sshd_effective.stdout"
+          - "'passwordauthentication yes' in test_sshd_effective.stdout"
+          - "primary_user in test_sshd_effective.stdout"
+        fail_msg: "GAGAL: Konfigurasi SSH belum sesuai: {{ test_sshd_effective.stdout }}"
+        success_msg: "SUKSES: SSH hardening & port {{ ssh_target_port }} aktif (port 22 nonaktif)."
+
+    - name: Self-Test Summary | Display complete verification report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[HARDENING REPORT] Host            : {{ inventory_hostname }}"
+          - "[HARDENING REPORT] Timezone        : {{ test_timezone.stdout }}"
+          - "[HARDENING REPORT] User & Sudo     : {{ test_user_id.stdout }}"
+          - "[HARDENING REPORT] Allowed Users   : {{ existing_allowed_users | join(', ') }}"
+          - "[HARDENING REPORT] Locked Users    : {{ users_to_disable | join(', ') if users_to_disable | length > 0 else 'None' }}"
+          - "[HARDENING REPORT] Port {{ ssh_target_port }}      : AKTIF & DAPAT DIAKSES"
+          - "[HARDENING REPORT] Port 22         : DIHAPUS & TIDAK DAPAT DIAKSES"
+          - "[HARDENING REPORT] SSH Effective   :"
+          - "{{ test_sshd_effective.stdout_lines }}"
+          - "=================================================================="
+
+  handlers:
+    - name: Reload SSH service
+      ansible.builtin.service:
+        name: "{{ 'ssh' if ansible_os_family == 'Debian' else 'sshd' }}"
+        state: restarted
