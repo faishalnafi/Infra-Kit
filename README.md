@@ -7,10 +7,10 @@ Reusable Infrastructure as Code (IaC) templates, automation playbooks, container
 
 ```text
 Infra-Kit/
-├── Ansible/                          # Playbook automasi server Linux (Stage 1 s.d. Stage 14)
+├── Ansible/                          # Playbook automasi server Linux (Stage 1 s.d. Stage 16)
 │   ├── ansible.cfg                   # Konfigurasi global Ansible, output YAML & timer
 │   ├── inventory.ini.example         # Template daftar host & kredensial SSH
-│   ├── site.yml                      # Master playbook (orkestrasi Stage 1 s.d. Stage 14)
+│   ├── site.yml                      # Master playbook (orkestrasi Stage 1 s.d. Stage 16)
 │   └── playbooks/                    # Playbook modular per siklus hidup server
 ├── Terraform/                        # Direktori modul Terraform/OpenTofu (belum berisi modul)
 ├── .gitignore                        # Daftar file lokal yang dikecualikan dari Git
@@ -53,7 +53,7 @@ Secara standar (*Separation of Concerns*), playbook **dipisah berdasarkan siklus
 Ansible/
 ├── ansible.cfg                         # Konfigurasi global + output YAML & timer di terminal
 ├── inventory.ini.example               # Contoh daftar host & kredensial SSH
-├── site.yml                            # Master playbook (menjalankan Stage 1 s.d. Stage 14 berurutan)
+├── site.yml                            # Master playbook (menjalankan Stage 1 s.d. Stage 16 berurutan)
 └── playbooks/
     ├── 01-update-linux.yml             # Stage 1: Update paket seluruh family induk Linux
     ├── 02-system-hardening.yml         # Stage 2: Timezone WIB, user nafi + sudo, & CIS SSH hardening (port 20022)
@@ -68,7 +68,9 @@ Ansible/
     ├── 11-hostname-ulimit.yml          # Stage 11: Hostname opsional & batas open files (nofile 65535)
     ├── 12-qemu-guest-agent.yml         # Stage 12: Instalasi & aktivasi QEMU Guest Agent (VM KVM/QEMU)
     ├── 13-prometheus.yml               # Stage 13: Instalasi & konfigurasi Prometheus 3.x + Node Exporter
-    └── 14-grafana.yml                  # Stage 14: Instalasi & konfigurasi Grafana OSS + datasource Prometheus
+    ├── 14-grafana.yml                  # Stage 14: Instalasi & konfigurasi Grafana OSS + datasource Prometheus
+    ├── 15-auditd.yml                   # Stage 15: Audit log sistem (auditd) & CIS baseline rules
+    └── 16-mac-security.yml             # Stage 16: Mandatory Access Control (SELinux / AppArmor)
 ```
 
 ---
@@ -207,6 +209,23 @@ Playbook lintas repositori ini mendeteksi `ansible_os_family` secara otomatis da
 - **Variabel penting:** `target_hosts`, `grafana_edition: "grafana"`, `grafana_http_addr: "127.0.0.1"`, `grafana_http_port: 3000`, `grafana_domain`, `grafana_admin_user: "admin"`, `grafana_admin_password: ""` (opsional, diproteksi `no_log`; jika kosong memakai default `admin` hingga diganti saat login pertama), `grafana_allow_sign_up: false`, `grafana_disable_gravatar: true`, `grafana_provision_prometheus: true`, `grafana_prometheus_url: "http://127.0.0.1:9090"`, `grafana_open_firewall: false`.
 - **Tag pada `site.yml`:** `monitoring`, `grafana`.
 
+### 15. `playbooks/15-auditd.yml`
+- Menginstal **Auditd** (`auditd` / `audit` / `sys-process/audit`) di seluruh **6 family induk Linux**.
+- Mengatur batas ukuran log pada `/etc/audit/auditd.conf` (**`max_log_file = 50` MB**, **`num_logs = 5`**, **`max_log_file_action = ROTATE`**, serta `SUSPEND` saat disk penuh agar server tidak halt).
+- Menerapkan **CIS Baseline Audit Rules** di `/etc/audit/rules.d/99-infra-kit-cis.rules` (memantau perubahan `/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/etc/ssh/sshd_config`, `/etc/localtime`, log login/logout `wtmp`/`btmp`/`lastlog`, pemuatan modul kernel `insmod`/`rmmod`/`modprobe`, dan eksekusi `sudo`/`su`), lalu memuat rule via `augenrules --load`.
+- Self-test via `auditctl -s`, `auditctl -l`, dan status service, lalu menampilkan `[AUDITD REPORT]` di terminal.
+- **Variabel penting:** `auditd_max_log_file_mb: 50`, `auditd_num_logs: 5`, `auditd_max_log_file_action: "ROTATE"`, `auditd_space_left_action: "SYSLOG"`, `auditd_admin_space_left_action: "SUSPEND"`, `auditd_disk_full_action: "SUSPEND"`, `auditd_disk_error_action: "SUSPEND"`.
+- **Tag pada `site.yml`:** `security`, `auditd`.
+
+### 16. `playbooks/16-mac-security.yml`
+- Menegakkan **Mandatory Access Control (MAC)**:
+  - **RedHat Family (SELinux):** Mengatur `SELINUX=enforcing` (`targeted`) di `/etc/selinux/config` dan memastikan port SSH `20022` berlabel `ssh_port_t`. Jika mode runtime sebelumnya `Permissive`, langsung mengaktifkan `Enforcing` via `setenforce 1`; jika sebelumnya `Disabled`, **tidak memaksa reboot** (aktif pada reboot terjadwal berikutnya).
+  - **Debian & SUSE Families (AppArmor):** Menginstal `apparmor` & `apparmor-utils`, mengaktifkan service `apparmor` bila modul kernel tersedia, dan memverifikasi profil via `aa-status`.
+  - **Archlinux / Alpine / Gentoo:** Memeriksa status kernel LSM (`/sys/kernel/security/lsm`) secara non-destruktif.
+- Self-test status enforcement dan ringkasan `[MAC REPORT]` di terminal.
+- **Variabel penting:** `mac_selinux_mode: "enforcing"`, `mac_selinux_policy: "targeted"`, `mac_ssh_port: 20022`, `mac_apparmor_enforce_profiles: []`.
+- **Tag pada `site.yml`:** `security`, `mac`.
+
 ---
 
 ## Cara Menjalankan & Memantau Feedback Terminal
@@ -252,6 +271,11 @@ ansible-playbook site.yml --tags monitoring
 ansible-playbook site.yml --tags prometheus
 ansible-playbook site.yml --tags grafana
 ansible-playbook site.yml --skip-tags monitoring
+
+# Hanya Auditd dan Mandatory Access Control (SELinux / AppArmor)
+ansible-playbook playbooks/15-auditd.yml
+ansible-playbook playbooks/16-mac-security.yml
+ansible-playbook site.yml --tags security
 ```
 
 ### Mengakses Prometheus & Grafana via SSH Port Forwarding
@@ -266,7 +290,7 @@ Setelah tunnel aktif, buka:
 - **Prometheus:** `http://127.0.0.1:9090`
 
 ### Output & Self-Test Otomatis di Terminal
-`ansible.cfg` sudah mengaktifkan `stdout_callback = yaml` serta `profile_tasks` dan `timer`. Seluruh 14 playbook menjalankan **Self-Test (`assert` + `debug`)** di akhir eksekusi sehingga hasil verifikasi langsung terlihat di terminal:
+`ansible.cfg` sudah mengaktifkan `stdout_callback = yaml` serta `profile_tasks` dan `timer`. Seluruh 16 playbook menjalankan **Self-Test (`assert` + `debug`)** di akhir eksekusi sehingga hasil verifikasi langsung terlihat di terminal:
 1. **`[UPDATE RESULT]`**: Hostname, OS & versi, kernel aktif, status update, dan status perlu reboot atau tidak.
 2. **`[HARDENING REPORT]`**:
    - `Test 1`: Verifikasi `date +"%Z %z"` bernilai `WIB +0700`.
@@ -284,6 +308,8 @@ Setelah tunnel aktif, buka:
 12. **`[QEMU-GA REPORT]`**: Tipe virtualisasi, ketersediaan channel virtio-serial, status instalasi/lewati, versi binary `qemu-ga`, dan status service.
 13. **`[PROMETHEUS REPORT]`**: Versi & arsitektur Prometheus, URL listen, retensi TSDB, hasil `promtool check config`, jumlah target aktif, status Node Exporter, dan status port firewall.
 14. **`[GRAFANA REPORT]`**: Versi Grafana, status database (`ok`), URL listen, lokasi `grafana.ini`, URL datasource Prometheus yang diprovisioning, dan status port firewall.
+15. **`[AUDITD REPORT]`**: Batas log (`50 MB x 5`), status service `auditd`, jumlah rule CIS yang termuat (`auditctl -l`), dan status kernel audit (`auditctl -s`).
+16. **`[MAC REPORT]`**: Engine MAC (`SELinux` / `AppArmor` / `LSM Check`), daftar kernel LSM aktif, serta status mode runtime & konfigurasi persisten.
 
 ---
 
