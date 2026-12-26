@@ -1,0 +1,4 @@
+*.pdf
+*.PDF
+Ansible/inventory.ini
+*.retry
