@@ -11,13 +11,16 @@ Secara standar korporasi (*Separation of Concerns*), playbook **dipisah berdasar
 Ansible/
 ├── ansible.cfg                       # Konfigurasi global + output YAML & timer di terminal
 ├── inventory.ini.example             # Contoh daftar host & kredensial SSH
-├── site.yml                          # Master playbook (menjalankan Stage 1 & Stage 2 berurutan)
+├── site.yml                          # Master playbook (menjalankan Stage 1 s.d. Stage 8 berurutan)
 └── playbooks/
     ├── 01-update-linux.yml           # Stage 1: Update paket seluruh family induk Linux
-    ├── 02-system-hardening.yml       # Stage 2: Timezone WIB, user nafi + sudo, & SSH hardening (port 20022)
+    ├── 02-system-hardening.yml       # Stage 2: Timezone WIB, user nafi + sudo, & CIS SSH hardening (port 20022)
     ├── 03-fail2ban.yml               # Stage 3: Instalasi & konfigurasi Fail2ban untuk port krusial
     ├── 04-unattended-upgrades.yml    # Stage 4: Auto-update keamanan (Unattended Upgrades)
-    └── 05-install-monitoring-tools.yml # Stage 5: Instalasi tools monitoring (htop, btop, duf, dll.)
+    ├── 05-install-monitoring-tools.yml # Stage 5: Instalasi tools monitoring (htop, btop, duf, dll.)
+    ├── 06-firewall.yml               # Stage 6: Host firewall default-deny (ufw / firewalld / nftables)
+    ├── 07-ntp-chrony.yml             # Stage 7: Sinkronisasi waktu NTP menggunakan Chrony
+    └── 08-kernel-sysctl.yml          # Stage 8: Kernel & network hardening (sysctl & TCP BBR)
 ```
 
 ---
@@ -51,9 +54,10 @@ Ansible/
 - **Whitelist Login & Lock User Lain:** Mengunci akses login `root` dan semua user interaktif lain **kecuali** yang ada di daftar:
   `[nafi, siadmin, hiadmin, diadmin, niadmin, meadmin]`
   *(User selain `nafi` pada daftar tersebut hanya menjadi pengecualian: tidak dibuat jika tidak ada, dan tidak dihapus/dikunci jika sudah ada).*
-- **SSH Key-First / Fallback Password & Migrasi Port `20022`:**
+- **SSH Key-First / Fallback Password, CIS Hardening & Migrasi Port `20022`:**
   - `PubkeyAuthentication yes` -> Jika login terdeteksi menggunakan SSH key yang valid, **langsung masuk tanpa diminta password**.
   - `PasswordAuthentication yes` -> Jika tidak menggunakan SSH key, **wajib memasukkan password**.
+  - **Parameter Tambahan CIS:** `MaxAuthTries 3`, `LoginGraceTime 30`, `ClientAliveInterval 300`, `ClientAliveCountMax 2`, `X11Forwarding no`, `AllowAgentForwarding no`, `MaxSessions 10`, dan `AllowTcpForwarding yes` (agar SSH Tunnel / VS Code Remote tetap bisa dipakai).
   - **Migrasi Port 2 Tahap Aman (`22` -> `20022`)**:
     1. Membuka port `20022` (termasuk SELinux `semanage` & `firewalld`/`ufw` jika aktif), restart SSH, lalu mengetes port `20022` dapat diakses (`[SSH PORT TEST 1]`).
     2. Mengalihkan koneksi Ansible ke `20022`, menghapus semua konfigurasi `Port 22` di `sshd_config` & `sshd_config.d/*.conf`, restart SSH, lalu mengetes port `22` **tidak dapat diakses** (`[SSH PORT TEST 2]`).
@@ -75,6 +79,26 @@ Ansible/
 ### 5. `playbooks/05-install-monitoring-tools.yml`
 - Menginstal paket monitoring & diagnostik (`htop`, `ncdu`, `btop`, `iotop`, `nethogs`, `duf`, `sysstat`) di seluruh **6 family induk Linux** (otomatis memasang `epel-release` pada RedHat/Rocky/AlmaLinux serta mengaktifkan `sysstat`/`sar` collector).
 - Self-test binary tiap tool dan ringkasan `[TOOLS REPORT]` di terminal.
+
+### 6. `playbooks/06-firewall.yml`
+- Mengaktifkan **host firewall *default-deny*** (*deny incoming*, *allow outgoing*) lintas 6 family Linux:
+  - **Debian & Archlinux:** `ufw` (menghapus aturan legacy port `22`/OpenSSH otomatis).
+  - **RedHat & SUSE:** `firewalld` (menghapus service `ssh` dan port `22/tcp` otomatis).
+  - **Alpine & Gentoo:** `nftables` dengan tabel khusus `inet infra_kit_filter` (tanpa `flush ruleset` agar chain Docker tetap aman).
+- Port masuk yang dibuka secara default: **`20022/tcp`**, **`80/tcp`**, **`443/tcp`**, dan **`443/udp`**.
+- Self-test status firewall aktif dan ringkasan `[FIREWALL REPORT]` di terminal.
+
+### 7. `playbooks/07-ntp-chrony.yml`
+- Menginstal dan mengaktifkan **Chrony** di seluruh **6 family induk Linux**.
+- Menggunakan **NTP Pool Indonesia** (`0..3.id.pool.ntp.org iburst`) dengan fallback `time.cloudflare.com` dan `time.google.com`.
+- Self-test via `chronyc tracking` & `chronyc sources` serta ringkasan `[NTP REPORT]` di terminal.
+
+### 8. `playbooks/08-kernel-sysctl.yml`
+- Menerapkan hardening kernel & jaringan di `/etc/sysctl.d/99-infra-kit-hardening.conf`:
+  - **Siap Docker/VPN:** `net.ipv4.ip_forward = 1` dan IPv6 tetap aktif (`disable_ipv6 = 0`).
+  - **TCP BBR:** Mengaktifkan `net.core.default_qdisc = fq` & `net.ipv4.tcp_congestion_control = bbr` (dengan *graceful fallback* jika kernel tidak mendukung `tcp_bbr`).
+  - **Proteksi Kernel & Jaringan:** `tcp_syncookies = 1`, `rp_filter = 1`, menonaktifkan ICMP redirect & source routing, `randomize_va_space = 2`, `kptr_restrict = 2`, `dmesg_restrict = 1`, `protected_hardlinks/symlinks = 1`, `suid_dumpable = 0`, dan `fs.file-max = 2097152`.
+- Self-test parameter aktif via `sysctl` + `assert` dan ringkasan `[SYSCTL REPORT]` di terminal.
 
 ---
 
@@ -108,7 +132,10 @@ ansible-playbook playbooks/02-system-hardening.yml
 - **`[HARDENING REPORT]`**:
   - `Test 1`: Verifikasi `date +"%Z %z"` bernilai `WIB +0700`.
   - `Test 2`: Verifikasi `id nafi` terdaftar di grup `sudo`/`wheel`.
-  - `Test 3`: Verifikasi konfigurasi aktif `sshd -T` (`port 20022`, tidak ada `port 22`, `permitrootlogin no`, `pubkeyauthentication yes`, `passwordauthentication yes`, dan `allowusers`), ditambah hasil `[SSH PORT TEST 1]` (port `20022` dapat diakses) dan `[SSH PORT TEST 2]` (port `22` tidak dapat diakses).
+  - `Test 3`: Verifikasi konfigurasi aktif `sshd -T` (`port 20022`, tidak ada `port 22`, `permitrootlogin no`, `pubkeyauthentication yes`, `passwordauthentication yes`, `maxauthtries 3`, `x11forwarding no`, `allowtcpforwarding yes`, dan `allowusers`), ditambah hasil `[SSH PORT TEST 1]` (port `20022` dapat diakses) dan `[SSH PORT TEST 2]` (port `22` tidak dapat diakses).
+- **`[FIREWALL REPORT]`**: Backend firewall (`ufw`/`firewalld`/`nftables`), kebijakan *default-deny*, daftar port TCP/UDP yang dibuka, serta output aturan aktif.
+- **`[NTP REPORT]`**: Path konfigurasi Chrony, waktu sistem terbaru, output `chronyc tracking`, dan `chronyc sources`.
+- **`[SYSCTL REPORT]`**: Versi kernel, status TCP BBR (`AKTIF` / `FALLBACK`), serta nilai parameter `sysctl` yang terverifikasi.
 
 ---
 
