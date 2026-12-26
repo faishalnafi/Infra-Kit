@@ -1,13 +1,17 @@
 ---
 # Master Playbook (Standar Korporasi)
-# Menjalankan seluruh tahapan secara berurutan (Stage 1 s.d. Stage 14):
+# Menjalankan seluruh tahapan baseline secara berurutan (Stage 1 s.d. Stage 16),
+# ditambah modul workload/panel opt-in (Stage 17 s.d. Stage 22 dengan tag `never`):
 # 1-11. Baseline OS, hardening, Fail2ban, unattended-upgrades, tools, firewall, NTP, sysctl, swap, log limits, hostname/ulimit
 # 12.   QEMU Guest Agent (khusus VM KVM/QEMU)
 # 13.   Prometheus + Node Exporter (group [monitoring] jika didefinisikan)
 # 14.   Grafana OSS + auto-provision datasource Prometheus
+# 15.   Auditd (CIS baseline audit rules & batas ukuran log)
+# 16.   Mandatory Access Control (SELinux / AppArmor)
+# 17-22. Modul opsional terpisah (tag `never`): Docker, Docker Swarm, Portainer, Dokploy, aaPanel, CyberPanel
 #
 # Untuk menjalankan terpisah, panggil langsung file di folder playbooks/
-# atau gunakan --tags (mis. --tags monitoring / --skip-tags monitoring).
+# atau gunakan --tags (mis. --tags docker / --tags portainer / --skip-tags monitoring).
 
 - name: Stage 1 | Update Linux Servers (All Major Families)
   ansible.builtin.import_playbook: playbooks/01-update-linux.yml
@@ -60,3 +64,54 @@
   tags:
     - monitoring
     - grafana
+
+- name: Stage 15 | Install & Configure Auditd (CIS Baseline & Log Retention)
+  ansible.builtin.import_playbook: playbooks/15-auditd.yml
+  tags:
+    - security
+    - auditd
+
+- name: Stage 16 | Enforce Mandatory Access Control (SELinux / AppArmor)
+  ansible.builtin.import_playbook: playbooks/16-mac-security.yml
+  tags:
+    - security
+    - mac
+
+# ------------------------------------------------------------------
+# Modul Workload & Panel Opsional (tag `never`: hanya jalan jika dipanggil eksplisit)
+# ------------------------------------------------------------------
+- name: Stage 17 | Install & Configure Docker Engine (Opt-In)
+  ansible.builtin.import_playbook: playbooks/17-docker.yml
+  tags:
+    - never
+    - docker
+
+- name: Stage 18 | Initialize & Join Docker Swarm Cluster (Opt-In)
+  ansible.builtin.import_playbook: playbooks/18-docker-swarm.yml
+  tags:
+    - never
+    - docker-swarm
+
+- name: Stage 19 | Install & Configure Portainer CE (Opt-In)
+  ansible.builtin.import_playbook: playbooks/19-portainer.yml
+  tags:
+    - never
+    - portainer
+
+- name: Stage 20 | Install & Configure Dokploy PaaS (Opt-In)
+  ansible.builtin.import_playbook: playbooks/20-dokploy.yml
+  tags:
+    - never
+    - dokploy
+
+- name: Stage 21 | Install & Verify aaPanel (Opt-In)
+  ansible.builtin.import_playbook: playbooks/21-aapanel.yml
+  tags:
+    - never
+    - aapanel
+
+- name: Stage 22 | Install & Verify CyberPanel (Opt-In)
+  ansible.builtin.import_playbook: playbooks/22-cyberpanel.yml
+  tags:
+    - never
+    - cyberpanel

@@ -1,0 +1,256 @@
+---
+- name: Stage 15 | Install & Configure Auditd (CIS Baseline & Log Retention)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    auditd_max_log_file_mb: 50
+    auditd_num_logs: 5
+    auditd_max_log_file_action: "ROTATE"
+    auditd_space_left_action: "SYSLOG"
+    auditd_admin_space_left_action: "SUSPEND"
+    auditd_disk_full_action: "SUSPEND"
+    auditd_disk_error_action: "SUSPEND"
+
+  tasks:
+    # ==================================================================
+    # 1. DETEKSI ARSITEKTUR & KONTEKS CONTAINER
+    # ==================================================================
+    - name: Determine audit architecture and container context
+      ansible.builtin.set_fact:
+        audit_arch: "{{ 'b64' if ansible_architecture in ['x86_64', 'aarch64', 'ppc64le', 's390x'] else 'b32' }}"
+        is_container_guest: >-
+          {{
+            (ansible_virtualization_role | default('') == 'guest') and
+            (ansible_virtualization_type | default('') in ['docker', 'lxc', 'podman', 'openvz', 'container'])
+          }}
+
+    # ==================================================================
+    # 2. INSTALL AUDITD (SEMUA 6 FAMILY INDUK LINUX)
+    # ==================================================================
+    - name: Debian Family | Install auditd
+      ansible.builtin.apt:
+        name: auditd
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: RedHat Family | Install audit package
+      ansible.builtin.package:
+        name: audit
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: SUSE Family | Install audit via zypper
+      ansible.builtin.command: zypper --non-interactive install -y audit
+      when: ansible_os_family == "Suse"
+      register: suse_audit_install
+      changed_when: "'Nothing to do.' not in suse_audit_install.stdout"
+
+    - name: Archlinux Family | Install audit via pacman
+      ansible.builtin.command: pacman -Sy --noconfirm --needed audit
+      when: ansible_os_family == "Archlinux"
+      register: arch_audit_install
+      changed_when: "'there is nothing to do' not in arch_audit_install.stdout"
+
+    - name: Alpine Family | Install audit via apk
+      ansible.builtin.command: apk add --no-cache audit
+      when: ansible_os_family == "Alpine"
+      register: alpine_audit_install
+      changed_when: "'Installing' in alpine_audit_install.stdout"
+
+    - name: Gentoo Family | Install audit via emerge
+      ansible.builtin.command: emerge --noreplace sys-process/audit
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_audit_install
+      changed_when: true
+
+    # ==================================================================
+    # 3. KONFIGURASI BATAS LOG & RETENSI (/etc/audit/auditd.conf)
+    # ==================================================================
+    - name: Ensure /var/log/audit directory exists with strict permissions
+      ansible.builtin.file:
+        path: /var/log/audit
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Ensure /etc/audit/rules.d directory exists
+      ansible.builtin.file:
+        path: /etc/audit/rules.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Configure auditd log size cap and rotation in /etc/audit/auditd.conf
+      ansible.builtin.lineinfile:
+        path: /etc/audit/auditd.conf
+        regexp: "^{{ item.key }}\\s*="
+        line: "{{ item.key }} = {{ item.value }}"
+      loop:
+        - { key: "max_log_file", value: "{{ auditd_max_log_file_mb }}" }
+        - { key: "num_logs", value: "{{ auditd_num_logs }}" }
+        - { key: "max_log_file_action", value: "{{ auditd_max_log_file_action }}" }
+        - { key: "space_left_action", value: "{{ auditd_space_left_action }}" }
+        - { key: "admin_space_left_action", value: "{{ auditd_admin_space_left_action }}" }
+        - { key: "disk_full_action", value: "{{ auditd_disk_full_action }}" }
+        - { key: "disk_error_action", value: "{{ auditd_disk_error_action }}" }
+      notify: Reload auditd configuration
+
+    # ==================================================================
+    # 4. TERAPKAN CIS BASELINE AUDIT RULES
+    # ==================================================================
+    - name: Check paths of privileged binaries for path-based audit rules
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /usr/bin/sudo
+        - /bin/su
+        - /usr/bin/su
+        - /sbin/insmod
+        - /sbin/rmmod
+        - /sbin/modprobe
+      register: audit_bin_stats
+
+    - name: Build map of existing privileged binaries
+      ansible.builtin.set_fact:
+        audit_bin_exists: "{{ dict(audit_bin_stats.results | map(attribute='item') | zip(audit_bin_stats.results | map(attribute='stat.exists'))) }}"
+
+    - name: Deploy CIS baseline audit rules to /etc/audit/rules.d/99-infra-kit-cis.rules
+      ansible.builtin.copy:
+        dest: /etc/audit/rules.d/99-infra-kit-cis.rules
+        owner: root
+        group: root
+        mode: "0640"
+        content: |
+          # Managed by Ansible (Infra-Kit) - CIS Baseline Audit Rules
+          # 1. Identity & Authentication Files
+          -w /etc/passwd -p wa -k identity
+          -w /etc/group -p wa -k identity
+          -w /etc/shadow -p wa -k identity
+          -w /etc/gshadow -p wa -k identity
+          -w /etc/security/opasswd -p wa -k identity
+
+          # 2. Privilege Escalation & Sudoers
+          -w /etc/sudoers -p wa -k scope
+          -w /etc/sudoers.d/ -p wa -k scope
+          -w /var/log/sudo.log -p wa -k actions
+
+          # 3. SSH & Time Configuration
+          -w /etc/ssh/sshd_config -p wa -k sshd
+          -w /etc/localtime -p wa -k time-change
+
+          # 4. Login, Logout & Session Tracking
+          -w /var/log/lastlog -p wa -k logins
+          -w /var/run/faillock/ -p wa -k logins
+          -w /var/run/utmp -p wa -k session
+          -w /var/log/wtmp -p wa -k logins
+          -w /var/log/btmp -p wa -k logins
+
+          # 5. Kernel Module Loading & Unloading
+          {% if audit_bin_exists['/sbin/insmod'] | default(false) %}
+          -w /sbin/insmod -p x -k modules
+          {% endif %}
+          {% if audit_bin_exists['/sbin/rmmod'] | default(false) %}
+          -w /sbin/rmmod -p x -k modules
+          {% endif %}
+          {% if audit_bin_exists['/sbin/modprobe'] | default(false) %}
+          -w /sbin/modprobe -p x -k modules
+          {% endif %}
+          -a always,exit -F arch={{ audit_arch }} -S init_module -S delete_module -k modules
+
+          # 6. Privileged Command Execution (sudo / su)
+          {% if audit_bin_exists['/usr/bin/sudo'] | default(false) %}
+          -a always,exit -F path=/usr/bin/sudo -F perm=x -F auid>=1000 -F auid!=4294967295 -k privileged
+          {% endif %}
+          {% if audit_bin_exists['/usr/bin/su'] | default(false) %}
+          -a always,exit -F path=/usr/bin/su -F perm=x -F auid>=1000 -F auid!=4294967295 -k privileged
+          {% elif audit_bin_exists['/bin/su'] | default(false) %}
+          -a always,exit -F path=/bin/su -F perm=x -F auid>=1000 -F auid!=4294967295 -k privileged
+          {% endif %}
+      register: audit_rules_file
+
+    - name: Enable and start auditd service (skipped in unprivileged containers if unsupported)
+      ansible.builtin.service:
+        name: auditd
+        enabled: true
+        state: started
+      register: auditd_service_start
+      failed_when: false
+
+    - name: Load auditd rules via augenrules or auditctl
+      ansible.builtin.shell: |
+        if command -v augenrules >/dev/null 2>&1; then
+          augenrules --load
+        else
+          auditctl -R /etc/audit/rules.d/99-infra-kit-cis.rules
+        fi
+      when:
+        - audit_rules_file.changed or (auditd_service_start.changed | default(false))
+        - not (is_container_guest | bool)
+      register: audit_rules_load
+      changed_when: true
+      failed_when: false
+
+    - name: Flush handlers to apply auditd.conf changes
+      ansible.builtin.meta: flush_handlers
+
+    # ==================================================================
+    # 5. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test 1 | Check auditd kernel status via auditctl -s
+      ansible.builtin.command: auditctl -s
+      register: auditctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Test 2 | Check loaded audit rules via auditctl -l
+      ansible.builtin.command: auditctl -l
+      register: auditctl_rules
+      changed_when: false
+      failed_when: false
+
+    - name: Test 3 | Check auditd service status
+      ansible.builtin.command: "{{ 'systemctl is-active auditd' if ansible_service_mgr == 'systemd' else 'rc-service auditd status' }}"
+      register: auditd_active_check
+      changed_when: false
+      failed_when: false
+
+    - name: Test 4 | Assert auditd is active and CIS rules are loaded on non-container hosts
+      ansible.builtin.assert:
+        that:
+          - "auditd_active_check.rc == 0"
+          - "auditctl_status.rc == 0"
+          - "'identity' in auditctl_rules.stdout"
+          - "'scope' in auditctl_rules.stdout"
+          - "'sshd' in auditctl_rules.stdout"
+        fail_msg: "GAGAL: auditd belum aktif atau rule CIS belum termuat! Status: {{ auditctl_status.stdout }} | Rules: {{ auditctl_rules.stdout }}"
+        success_msg: "SUKSES: auditd aktif dan rule CIS Baseline termuat."
+      when: not (is_container_guest | bool)
+
+    - name: Self-Test Summary | Display Auditd report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[AUDITD REPORT] Host         : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[AUDITD REPORT] Log Cap      : {{ auditd_max_log_file_mb }} MB x {{ auditd_num_logs }} files ({{ auditd_max_log_file_action }})"
+          - "[AUDITD REPORT] Service      : {{ 'ACTIVE' if auditd_active_check.rc == 0 else 'SKIPPED/INACTIVE (Container)' }}"
+          - "[AUDITD REPORT] Rules Loaded : {{ (auditctl_rules.stdout_lines | length) if auditctl_rules.rc == 0 else 0 }} rules"
+          - "[AUDITD REPORT] Kernel Stat  :"
+          - "{{ auditctl_status.stdout_lines if auditctl_status.rc == 0 else ['Kernel audit netlink tidak tersedia di container'] }}"
+          - "=================================================================="
+
+  handlers:
+    - name: Reload auditd configuration
+      ansible.builtin.shell: |
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet auditd; then
+          kill -HUP "$(pidof auditd)" >/dev/null 2>&1 || service auditd reload >/dev/null 2>&1 || true
+        elif command -v rc-service >/dev/null 2>&1; then
+          rc-service auditd reload >/dev/null 2>&1 || true
+        fi
+      changed_when: false
+      failed_when: false

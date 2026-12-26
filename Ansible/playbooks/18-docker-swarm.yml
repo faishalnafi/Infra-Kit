@@ -1,0 +1,260 @@
+---
+- name: Stage 18 | Initialize & Join Docker Swarm Cluster
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    # Alamat advertise node (override via host_vars jika pakai IP private/VPN)
+    swarm_advertise_addr: "{{ ansible_default_ipv4.address | default(ansible_host | default('127.0.0.1')) }}"
+    swarm_listen_addr: "0.0.0.0:2377"
+    swarm_manager_group: "swarm_managers"
+    swarm_worker_group: "swarm_workers"
+    # Otomatis buka port wajib Swarm (2377/tcp, 7946/tcp+udp, 4789/udp) di firewall aktif
+    swarm_open_firewall: true
+    swarm_firewall_tcp_ports:
+      - 2377
+      - 7946
+    swarm_firewall_udp_ports:
+      - 7946
+      - 4789
+
+  tasks:
+    # ==================================================================
+    # 1. VALIDASI PRASYARAT DOCKER ENGINE & KONFLIK LIVE-RESTORE
+    # ==================================================================
+    - name: Check if Docker CLI is installed
+      ansible.builtin.command: which docker
+      register: docker_bin_check
+      changed_when: false
+      failed_when: false
+
+    - name: Assert Docker Engine is installed before initializing Swarm
+      ansible.builtin.assert:
+        that:
+          - "docker_bin_check.rc == 0"
+        fail_msg: "GAGAL: Docker Engine belum terpasang! Jalankan playbooks/17-docker.yml terlebih dahulu."
+        success_msg: "Prasyarat terpenuhi: Docker Engine terdeteksi di {{ docker_bin_check.stdout | trim }}."
+
+    - name: Ensure Docker service is started and enabled
+      ansible.builtin.service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Check if /etc/docker/daemon.json exists
+      ansible.builtin.stat:
+        path: /etc/docker/daemon.json
+      register: docker_daemon_stat
+
+    - name: Read /etc/docker/daemon.json when present
+      ansible.builtin.slurp:
+        src: /etc/docker/daemon.json
+      when: docker_daemon_stat.stat.exists
+      register: docker_daemon_raw
+
+    - name: Disable live-restore in /etc/docker/daemon.json (incompatible with Docker Swarm)
+      ansible.builtin.copy:
+        dest: /etc/docker/daemon.json
+        owner: root
+        group: root
+        mode: "0644"
+        content: "{{ ((docker_daemon_raw.content | b64decode | from_json) | combine({'live-restore': false})) | to_nice_json }}\n"
+      when:
+        - docker_daemon_stat.stat.exists
+        - ((docker_daemon_raw.content | b64decode | from_json).get('live-restore', false) | bool)
+      notify: Restart docker for swarm
+
+    - name: Flush handlers if daemon.json was updated
+      ansible.builtin.meta: flush_handlers
+
+    # ==================================================================
+    # 2. BUKA PORT WAJIB DOCKER SWARM DI FIREWALL AKTIF
+    # ==================================================================
+    - name: UFW | Allow Docker Swarm TCP ports if UFW is active
+      ansible.builtin.shell: |
+        if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+          ufw allow {{ item }}/tcp
+        fi
+      loop: "{{ swarm_firewall_tcp_ports }}"
+      when:
+        - swarm_open_firewall | bool
+        - ansible_os_family in ["Debian", "Archlinux"]
+      changed_when: false
+
+    - name: UFW | Allow Docker Swarm UDP ports if UFW is active
+      ansible.builtin.shell: |
+        if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+          ufw allow {{ item }}/udp
+        fi
+      loop: "{{ swarm_firewall_udp_ports }}"
+      when:
+        - swarm_open_firewall | bool
+        - ansible_os_family in ["Debian", "Archlinux"]
+      changed_when: false
+
+    - name: firewalld | Allow Docker Swarm TCP ports if firewalld is active
+      ansible.builtin.shell: |
+        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+          firewall-cmd --permanent --add-port={{ item }}/tcp
+          firewall-cmd --reload
+        fi
+      loop: "{{ swarm_firewall_tcp_ports }}"
+      when:
+        - swarm_open_firewall | bool
+        - ansible_os_family in ["RedHat", "Suse"]
+      changed_when: false
+
+    - name: firewalld | Allow Docker Swarm UDP ports if firewalld is active
+      ansible.builtin.shell: |
+        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+          firewall-cmd --permanent --add-port={{ item }}/udp
+          firewall-cmd --reload
+        fi
+      loop: "{{ swarm_firewall_udp_ports }}"
+      when:
+        - swarm_open_firewall | bool
+        - ansible_os_family in ["RedHat", "Suse"]
+      changed_when: false
+
+    - name: nftables | Allow Docker Swarm ports in infra_kit_filter table
+      ansible.builtin.shell: |
+        if command -v nft >/dev/null 2>&1 && nft list table inet infra_kit_filter >/dev/null 2>&1; then
+          for p in {{ swarm_firewall_tcp_ports | join(' ') }}; do
+            nft list table inet infra_kit_filter | grep -q "tcp dport $p accept" || \
+              nft add rule inet infra_kit_filter input tcp dport $p accept
+          done
+          for p in {{ swarm_firewall_udp_ports | join(' ') }}; do
+            nft list table inet infra_kit_filter | grep -q "udp dport $p accept" || \
+              nft add rule inet infra_kit_filter input udp dport $p accept
+          done
+        fi
+      when:
+        - swarm_open_firewall | bool
+        - ansible_os_family in ["Alpine", "Gentoo"]
+      changed_when: false
+
+    # ==================================================================
+    # 3. PENENTUAN PERAN NODE & INISIALISASI / JOIN SWARM
+    # ==================================================================
+    - name: Determine Swarm manager and worker roles for this host
+      ansible.builtin.set_fact:
+        swarm_has_explicit_groups: "{{ (groups.get(swarm_manager_group, []) | length) > 0 }}"
+        swarm_primary_manager: >-
+          {{
+            groups[swarm_manager_group][0]
+            if ((groups.get(swarm_manager_group, []) | length) > 0)
+            else ansible_play_hosts[0]
+          }}
+
+    - name: Set boolean role flags for current node
+      ansible.builtin.set_fact:
+        swarm_is_primary_manager: "{{ inventory_hostname == swarm_primary_manager }}"
+        swarm_is_manager: >-
+          {{
+            (inventory_hostname in groups.get(swarm_manager_group, []))
+            if (swarm_has_explicit_groups | bool)
+            else (inventory_hostname == swarm_primary_manager)
+          }}
+        swarm_is_worker: >-
+          {{
+            (inventory_hostname in groups.get(swarm_worker_group, []))
+            if (swarm_has_explicit_groups | bool)
+            else (inventory_hostname != swarm_primary_manager)
+          }}
+
+    - name: Check current Swarm local node state
+      ansible.builtin.command: "docker info --format '{{ '{{' }}.Swarm.LocalNodeState{{ '}}' }}'"
+      register: swarm_state_before
+      changed_when: false
+
+    - name: Primary Manager | Initialize Docker Swarm cluster
+      ansible.builtin.command: >-
+        docker swarm init
+        --advertise-addr {{ swarm_advertise_addr }}
+        --listen-addr {{ swarm_listen_addr }}
+      when:
+        - swarm_is_primary_manager | bool
+        - (swarm_state_before.stdout | trim) != "active"
+      register: swarm_init_cmd
+      changed_when: true
+
+    - name: Primary Manager | Retrieve Swarm manager join token
+      ansible.builtin.command: docker swarm join-token -q manager
+      when: swarm_is_primary_manager | bool
+      register: swarm_manager_token_cmd
+      changed_when: false
+      no_log: true
+
+    - name: Primary Manager | Retrieve Swarm worker join token
+      ansible.builtin.command: docker swarm join-token -q worker
+      when: swarm_is_primary_manager | bool
+      register: swarm_worker_token_cmd
+      changed_when: false
+      no_log: true
+
+    - name: Secondary Managers | Join Docker Swarm cluster as manager
+      ansible.builtin.command: >-
+        docker swarm join
+        --token {{ hostvars[swarm_primary_manager].swarm_manager_token_cmd.stdout | trim }}
+        --advertise-addr {{ swarm_advertise_addr }}
+        {{ hostvars[swarm_primary_manager].swarm_advertise_addr }}:2377
+      when:
+        - swarm_is_manager | bool
+        - not (swarm_is_primary_manager | bool)
+        - (swarm_state_before.stdout | trim) != "active"
+      no_log: true
+      changed_when: true
+
+    - name: Workers | Join Docker Swarm cluster as worker
+      ansible.builtin.command: >-
+        docker swarm join
+        --token {{ hostvars[swarm_primary_manager].swarm_worker_token_cmd.stdout | trim }}
+        --advertise-addr {{ swarm_advertise_addr }}
+        {{ hostvars[swarm_primary_manager].swarm_advertise_addr }}:2377
+      when:
+        - swarm_is_worker | bool
+        - (swarm_state_before.stdout | trim) != "active"
+      no_log: true
+      changed_when: true
+
+    # ==================================================================
+    # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test 1 | Verify Swarm state is active on this node
+      ansible.builtin.command: "docker info --format '{{ '{{' }}.Swarm.LocalNodeState{{ '}}' }}'"
+      register: swarm_state_after
+      changed_when: false
+
+    - name: Test 2 | List cluster nodes on Swarm managers
+      ansible.builtin.command: docker node ls
+      when: swarm_is_manager | bool
+      register: swarm_node_ls
+      changed_when: false
+
+    - name: Test 3 | Assert node is active in Docker Swarm cluster
+      ansible.builtin.assert:
+        that:
+          - "(swarm_state_after.stdout | trim) == 'active'"
+          - "(not (swarm_is_manager | bool)) or (swarm_node_ls.rc == 0)"
+        fail_msg: "GAGAL: Node {{ inventory_hostname }} belum aktif di Docker Swarm (state={{ swarm_state_after.stdout | trim }})."
+        success_msg: "SUKSES: Node {{ inventory_hostname }} aktif dalam Docker Swarm ({{ 'Manager' if (swarm_is_manager | bool) else 'Worker' }})."
+
+    - name: Self-Test Summary | Display Docker Swarm report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[DOCKER SWARM REPORT] Host            : {{ inventory_hostname }}"
+          - "[DOCKER SWARM REPORT] Role            : {{ 'Primary Manager' if (swarm_is_primary_manager | bool) else ('Manager' if (swarm_is_manager | bool) else 'Worker') }}"
+          - "[DOCKER SWARM REPORT] Advertise Addr  : {{ swarm_advertise_addr }}"
+          - "[DOCKER SWARM REPORT] Swarm State     : {{ swarm_state_after.stdout | trim }}"
+          - "[DOCKER SWARM REPORT] Firewall Ports  : {{ ('2377/tcp, 7946/tcp+udp, 4789/udp DIBUKA') if (swarm_open_firewall | bool) else 'TIDAK DIUBAH' }}"
+          - "[DOCKER SWARM REPORT] Cluster Nodes   :"
+          - "{{ swarm_node_ls.stdout_lines if (swarm_is_manager | bool) else ['Lihat ringkasan node pada Primary Manager: ' ~ swarm_primary_manager] }}"
+          - "=================================================================="
+
+  handlers:
+    - name: Restart docker for swarm
+      ansible.builtin.service:
+        name: docker
+        state: restarted

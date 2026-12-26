@@ -21,3 +21,11 @@ ansible_ssh_private_key_file=~/.ssh/id_ed25519
 # memasang Prometheus & Grafana pada seluruh host yang ditargetkan.
 # [monitoring]
 # ubuntu-01
+
+# Opsional: tentukan peran node untuk Stage 18 (Docker Swarm multi-node).
+# Jika tidak didefinisikan, host pertama menjadi Primary Manager dan host lain (jika ada) menjadi Worker.
+# [swarm_managers]
+# ubuntu-01
+#
+# [swarm_workers]
+# debian-01
