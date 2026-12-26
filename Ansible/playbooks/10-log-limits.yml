@@ -1,0 +1,157 @@
+---
+- name: Stage 10 | Configure Journald & Logrotate Storage Limits
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    journald_system_max_use: "500M"
+    journald_runtime_max_use: "100M"
+    journald_system_max_file_size: "50M"
+    journald_max_retention_sec: "1month"
+    journald_compress: "yes"
+
+  tasks:
+    # ==================================================================
+    # 1. BATAS UKURAN & RETENSI SYSTEMD-JOURNALD
+    # ==================================================================
+    - name: systemd-journald | Ensure /etc/systemd/journald.conf.d and /var/log/journal exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/systemd/journald.conf.d
+        - /var/log/journal
+      when: ansible_service_mgr == "systemd"
+
+    - name: systemd-journald | Deploy /etc/systemd/journald.conf.d/99-infra-kit-limits.conf
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/99-infra-kit-limits.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          [Journal]
+          Storage=persistent
+          Compress={{ journald_compress }}
+          SystemMaxUse={{ journald_system_max_use }}
+          RuntimeMaxUse={{ journald_runtime_max_use }}
+          SystemMaxFileSize={{ journald_system_max_file_size }}
+          MaxRetentionSec={{ journald_max_retention_sec }}
+      when: ansible_service_mgr == "systemd"
+      notify: Restart systemd-journald
+
+    - name: Flush handlers to restart systemd-journald if changed
+      ansible.builtin.meta: flush_handlers
+
+    - name: systemd-journald | Vacuum existing logs to respect size and retention cap
+      ansible.builtin.command: "journalctl --vacuum-size={{ journald_system_max_use }} --vacuum-time=30d"
+      when: ansible_service_mgr == "systemd"
+      changed_when: false
+      failed_when: false
+
+    # ==================================================================
+    # 2. INSTALL & KONFIGURASI LOGROTATE (SEMUA FAMILY INDUK LINUX)
+    # ==================================================================
+    - name: Debian & RedHat Families | Install logrotate
+      ansible.builtin.package:
+        name: logrotate
+        state: present
+      when: ansible_os_family in ["Debian", "RedHat"]
+
+    - name: SUSE Family | Install logrotate via zypper
+      ansible.builtin.command: zypper --non-interactive install -y logrotate
+      when: ansible_os_family == "Suse"
+      register: suse_logrotate_install
+      changed_when: "'Nothing to do.' not in suse_logrotate_install.stdout"
+
+    - name: Archlinux Family | Install logrotate via pacman
+      ansible.builtin.command: pacman -Sy --noconfirm --needed logrotate
+      when: ansible_os_family == "Archlinux"
+      register: arch_logrotate_install
+      changed_when: "'there is nothing to do' not in arch_logrotate_install.stdout"
+
+    - name: Alpine Family | Install logrotate via apk
+      ansible.builtin.command: apk add --no-cache logrotate
+      when: ansible_os_family == "Alpine"
+      register: alpine_logrotate_install
+      changed_when: "'Installing' in alpine_logrotate_install.stdout"
+
+    - name: Gentoo Family | Install logrotate via emerge
+      ansible.builtin.command: emerge --noreplace app-admin/logrotate
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_logrotate_install
+      changed_when: true
+
+    - name: logrotate | Enable compression in /etc/logrotate.conf
+      ansible.builtin.lineinfile:
+        path: /etc/logrotate.conf
+        regexp: '^#?\s*compress$'
+        line: 'compress'
+      ignore_errors: true
+
+    - name: systemd | Enable and start logrotate.timer if unit exists
+      ansible.builtin.shell: |
+        systemctl list-unit-files logrotate.timer | grep -q logrotate.timer && systemctl enable --now logrotate.timer || true
+      when: ansible_service_mgr == "systemd"
+      changed_when: false
+
+    - name: Alpine Family | Ensure crond is enabled and started for logrotate
+      ansible.builtin.service:
+        name: crond
+        enabled: true
+        state: started
+      when: ansible_os_family == "Alpine"
+
+    # ==================================================================
+    # 3. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test 1 | Check systemd-journald active status
+      ansible.builtin.command: systemctl is-active systemd-journald
+      when: ansible_service_mgr == "systemd"
+      register: journald_active
+      changed_when: false
+
+    - name: Test 2 | Check current journald disk usage
+      ansible.builtin.command: journalctl --disk-usage
+      when: ansible_service_mgr == "systemd"
+      register: journald_usage
+      changed_when: false
+
+    - name: Test 3 | Assert systemd-journald is active
+      ansible.builtin.assert:
+        that:
+          - "journald_active.stdout | trim == 'active'"
+        fail_msg: "GAGAL: systemd-journald tidak aktif!"
+        success_msg: "SUKSES: systemd-journald aktif dengan batas {{ journald_system_max_use }} / {{ journald_max_retention_sec }}."
+      when: ansible_service_mgr == "systemd"
+
+    - name: Test 4 | Check logrotate installation
+      ansible.builtin.command: logrotate --version
+      register: logrotate_ver
+      changed_when: false
+
+    - name: Test 5 | Assert logrotate is installed and executable
+      ansible.builtin.assert:
+        that:
+          - "logrotate_ver.rc == 0"
+        fail_msg: "GAGAL: logrotate tidak dapat dijalankan!"
+        success_msg: "SUKSES: logrotate tersedia dan kompresi diaktifkan."
+
+    - name: Self-Test Summary | Display Log Limits report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[LOG LIMITS REPORT] Host             : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[LOG LIMITS REPORT] SystemMaxUse     : {{ journald_system_max_use if ansible_service_mgr == 'systemd' else 'N/A (non-systemd)' }}"
+          - "[LOG LIMITS REPORT] MaxRetentionSec  : {{ journald_max_retention_sec if ansible_service_mgr == 'systemd' else 'N/A (non-systemd)' }}"
+          - "[LOG LIMITS REPORT] Compress         : {{ journald_compress }}"
+          - "[LOG LIMITS REPORT] Journald Usage   : {{ journald_usage.stdout | default('N/A (non-systemd)') }}"
+          - "[LOG LIMITS REPORT] Logrotate        : {{ logrotate_ver.stdout_lines[0] | default(logrotate_ver.stderr_lines[0] | default('OK')) }}"
+          - "=================================================================="
+
+  handlers:
+    - name: Restart systemd-journald
+      ansible.builtin.service:
+        name: systemd-journald
+        state: restarted

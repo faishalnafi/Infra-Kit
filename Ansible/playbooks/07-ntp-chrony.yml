@@ -1,0 +1,146 @@
+---
+- name: Stage 7 | Configure NTP Time Synchronization (Chrony)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    ntp_pools:
+      - "0.id.pool.ntp.org"
+      - "1.id.pool.ntp.org"
+      - "2.id.pool.ntp.org"
+      - "3.id.pool.ntp.org"
+    ntp_fallback_servers:
+      - "time.cloudflare.com"
+      - "time.google.com"
+
+  tasks:
+    # ==================================================================
+    # 1. INSTALL CHRONY (SEMUA FAMILY INDUK LINUX)
+    # ==================================================================
+    - name: Debian & RedHat Families | Install chrony
+      ansible.builtin.package:
+        name: chrony
+        state: present
+      when: ansible_os_family in ["Debian", "RedHat"]
+
+    - name: SUSE Family | Install chrony via zypper
+      ansible.builtin.command: zypper --non-interactive install -y chrony
+      when: ansible_os_family == "Suse"
+      register: suse_chrony_install
+      changed_when: "'Nothing to do.' not in suse_chrony_install.stdout"
+
+    - name: Archlinux Family | Install chrony via pacman
+      ansible.builtin.command: pacman -Sy --noconfirm --needed chrony
+      when: ansible_os_family == "Archlinux"
+      register: arch_chrony_install
+      changed_when: "'there is nothing to do' not in arch_chrony_install.stdout"
+
+    - name: Alpine Family | Install chrony via apk
+      ansible.builtin.command: apk add --no-cache chrony
+      when: ansible_os_family == "Alpine"
+      register: alpine_chrony_install
+      changed_when: "'Installing' in alpine_chrony_install.stdout"
+
+    - name: Gentoo Family | Install chrony via emerge
+      ansible.builtin.command: emerge --noreplace net-misc/chrony
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_chrony_install
+      changed_when: true
+
+    # ==================================================================
+    # 2. KONFIGURASI CHRONY (INDONESIA POOL + FALLBACK GLOBAL)
+    # ==================================================================
+    - name: Detect whether /etc/chrony directory exists
+      ansible.builtin.stat:
+        path: /etc/chrony
+      register: chrony_dir_stat
+
+    - name: Determine chrony.conf path
+      ansible.builtin.set_fact:
+        chrony_conf_path: "{{ '/etc/chrony/chrony.conf' if chrony_dir_stat.stat.exists else '/etc/chrony.conf' }}"
+        chrony_service_name: "{{ 'chrony' if ansible_os_family == 'Debian' else 'chronyd' }}"
+
+    - name: Ensure /var/lib/chrony directory exists
+      ansible.builtin.file:
+        path: /var/lib/chrony
+        state: directory
+        mode: "0750"
+
+    - name: Deploy Chrony configuration file
+      ansible.builtin.copy:
+        dest: "{{ chrony_conf_path }}"
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          {% for pool in ntp_pools %}
+          pool {{ pool }} iburst maxsources 2
+          {% endfor %}
+
+          {% for server in ntp_fallback_servers %}
+          server {{ server }} iburst
+          {% endfor %}
+
+          driftfile /var/lib/chrony/chrony.drift
+          makestep 1.0 3
+          rtcsync
+      notify: Restart chrony service
+
+    - name: Enable and start Chrony service
+      ansible.builtin.service:
+        name: "{{ chrony_service_name }}"
+        enabled: true
+        state: started
+
+    - name: Flush handlers to apply Chrony configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait briefly for Chrony initial sync
+      ansible.builtin.command: chronyc waitsync 3 0.5
+      changed_when: false
+      ignore_errors: true
+
+    # ==================================================================
+    # 3. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test 1 | Get current system date
+      ansible.builtin.command: date
+      register: ntp_system_date
+      changed_when: false
+
+    - name: Test 2 | Check chronyc tracking
+      ansible.builtin.command: chronyc tracking
+      register: chrony_tracking
+      changed_when: false
+
+    - name: Test 3 | Check chronyc sources
+      ansible.builtin.command: chronyc sources
+      register: chrony_sources
+      changed_when: false
+
+    - name: Test 4 | Assert Chrony tracking and sources are healthy
+      ansible.builtin.assert:
+        that:
+          - "chrony_tracking.rc == 0"
+          - "chrony_sources.rc == 0"
+        fail_msg: "GAGAL: Chrony tidak merespons dengan benar."
+        success_msg: "SUKSES: Chrony aktif dan tersinkronisasi dengan pool NTP."
+
+    - name: Self-Test Summary | Display NTP report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[NTP REPORT] Host        : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[NTP REPORT] Config File : {{ chrony_conf_path }}"
+          - "[NTP REPORT] System Date : {{ ntp_system_date.stdout }}"
+          - "[NTP REPORT] Tracking    :"
+          - "{{ chrony_tracking.stdout_lines }}"
+          - "[NTP REPORT] Sources     :"
+          - "{{ chrony_sources.stdout_lines }}"
+          - "=================================================================="
+
+  handlers:
+    - name: Restart chrony service
+      ansible.builtin.service:
+        name: "{{ chrony_service_name }}"
+        state: restarted

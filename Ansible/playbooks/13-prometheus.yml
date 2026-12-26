@@ -1,0 +1,532 @@
+---
+- name: Stage 13 | Install & Configure Prometheus & Node Exporter
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    # Prometheus 3.13 LTS (didukung hingga 31 Juli 2027)
+    prometheus_version: "3.13.7"
+    node_exporter_version: "1.13.1"
+    prometheus_install_node_exporter: true
+
+    # Default aman: bind ke loopback (akses via SSH tunnel / reverse proxy).
+    # Override ke "0.0.0.0" jika ingin diakses langsung dari jaringan internal.
+    prometheus_bind_host: "127.0.0.1"
+    prometheus_port: 9090
+    node_exporter_bind_host: "127.0.0.1"
+    node_exporter_port: 9100
+
+    prometheus_retention_time: "30d"
+    prometheus_scrape_interval: "15s"
+    prometheus_evaluation_interval: "15s"
+    prometheus_node_exporter_targets:
+      - "127.0.0.1:9100"
+
+    # Set true untuk otomatis membuka port di firewall aktif (ufw/firewalld/nftables).
+    prometheus_open_firewall: false
+    node_exporter_open_firewall: false
+
+    prometheus_arch_map:
+      x86_64: "amd64"
+      aarch64: "arm64"
+      armv7l: "armv7"
+
+  tasks:
+    # ==================================================================
+    # 1. VALIDASI ARSITEKTUR & PRASYARAT PAKET
+    # ==================================================================
+    - name: Determine target CPU architecture and connection check hosts
+      ansible.builtin.set_fact:
+        prometheus_arch: "{{ prometheus_arch_map[ansible_architecture] | default('') }}"
+        prometheus_check_host: "{{ '127.0.0.1' if prometheus_bind_host in ['0.0.0.0', '::', ''] else prometheus_bind_host }}"
+        node_exporter_check_host: "{{ '127.0.0.1' if node_exporter_bind_host in ['0.0.0.0', '::', ''] else node_exporter_bind_host }}"
+        prometheus_nologin_shell: "{{ '/usr/sbin/nologin' if ansible_os_family == 'Debian' else '/sbin/nologin' }}"
+
+    - name: Assert CPU architecture is supported by official Prometheus releases
+      ansible.builtin.assert:
+        that:
+          - "prometheus_arch | length > 0"
+        fail_msg: "GAGAL: Arsitektur CPU '{{ ansible_architecture }}' belum dipetakan untuk rilis binary Prometheus."
+        success_msg: "Arsitektur CPU terdeteksi: {{ ansible_architecture }} -> {{ prometheus_arch }}."
+
+    - name: Debian Family | Install prerequisite packages (tar, gzip, ca-certificates)
+      ansible.builtin.apt:
+        name:
+          - tar
+          - gzip
+          - ca-certificates
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: RedHat Family | Install prerequisite packages (tar, gzip, ca-certificates)
+      ansible.builtin.package:
+        name:
+          - tar
+          - gzip
+          - ca-certificates
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: SUSE Family | Install prerequisite packages via zypper
+      ansible.builtin.command: zypper --non-interactive install -y tar gzip ca-certificates
+      when: ansible_os_family == "Suse"
+      register: suse_prom_prereq
+      changed_when: "'Nothing to do.' not in suse_prom_prereq.stdout"
+
+    - name: Archlinux Family | Install prerequisite packages via pacman
+      ansible.builtin.command: pacman -Sy --noconfirm --needed tar gzip ca-certificates
+      when: ansible_os_family == "Archlinux"
+      register: arch_prom_prereq
+      changed_when: "'there is nothing to do' not in arch_prom_prereq.stdout"
+
+    - name: Alpine Family | Install prerequisite packages via apk
+      ansible.builtin.command: apk add --no-cache tar gzip ca-certificates
+      when: ansible_os_family == "Alpine"
+      register: alpine_prom_prereq
+      changed_when: "'Installing' in alpine_prom_prereq.stdout"
+
+    - name: Gentoo Family | Install prerequisite packages via emerge
+      ansible.builtin.command: emerge --noreplace app-arch/tar app-arch/gzip app-misc/ca-certificates
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_prom_prereq
+      changed_when: true
+
+    # ==================================================================
+    # 2. USER, GROUP & DIREKTORI PROMETHEUS
+    # ==================================================================
+    - name: Ensure prometheus system group exists
+      ansible.builtin.group:
+        name: prometheus
+        system: true
+        state: present
+
+    - name: Ensure prometheus system user exists
+      ansible.builtin.user:
+        name: prometheus
+        group: prometheus
+        system: true
+        create_home: false
+        shell: "{{ prometheus_nologin_shell }}"
+        state: present
+
+    - name: Ensure Prometheus configuration and data directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: prometheus
+        group: prometheus
+        mode: "0750"
+      loop:
+        - /etc/prometheus
+        - /etc/prometheus/rules
+        - /var/lib/prometheus
+
+    # ==================================================================
+    # 3. INSTALASI BINARY PROMETHEUS (OFFICIAL RELEASE)
+    # ==================================================================
+    # Catatan Prometheus 3.x: direktori consoles/ dan console_libraries/ sudah
+    # dihapus dari tarball resmi. Jangan merujuk atau meneruskan flag
+    # --web.console.templates / --web.console.libraries.
+    - name: Check currently installed Prometheus version
+      ansible.builtin.shell: /usr/local/bin/prometheus --version 2>&1
+      register: prom_current_ver
+      failed_when: false
+      changed_when: false
+
+    - name: Determine whether Prometheus binary needs installation or upgrade
+      ansible.builtin.set_fact:
+        prom_needs_install: "{{ (prom_current_ver.rc != 0) or (prometheus_version not in (prom_current_ver.stdout | default(''))) }}"
+
+    - name: Download Prometheus release archive
+      ansible.builtin.get_url:
+        url: "https://github.com/prometheus/prometheus/releases/download/v{{ prometheus_version }}/prometheus-{{ prometheus_version }}.linux-{{ prometheus_arch }}.tar.gz"
+        dest: "/tmp/prometheus-{{ prometheus_version }}.tar.gz"
+        mode: "0644"
+      when: prom_needs_install | bool
+
+    - name: Extract Prometheus release archive
+      ansible.builtin.unarchive:
+        src: "/tmp/prometheus-{{ prometheus_version }}.tar.gz"
+        dest: /tmp
+        remote_src: true
+      when: prom_needs_install | bool
+
+    - name: Install Prometheus binaries to /usr/local/bin
+      ansible.builtin.copy:
+        src: "/tmp/prometheus-{{ prometheus_version }}.linux-{{ prometheus_arch }}/{{ item }}"
+        dest: "/usr/local/bin/{{ item }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - prometheus
+        - promtool
+      when: prom_needs_install | bool
+      notify: Restart prometheus
+
+    - name: Clean up temporary Prometheus download files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/prometheus-{{ prometheus_version }}.tar.gz"
+        - "/tmp/prometheus-{{ prometheus_version }}.linux-{{ prometheus_arch }}"
+      when: prom_needs_install | bool
+
+    # ==================================================================
+    # 4. INSTALASI BINARY NODE EXPORTER (OPSIONAL, DEFAULT AKTIF)
+    # ==================================================================
+    - name: Check currently installed Node Exporter version
+      ansible.builtin.shell: /usr/local/bin/node_exporter --version 2>&1
+      when: prometheus_install_node_exporter | bool
+      register: ne_current_ver
+      failed_when: false
+      changed_when: false
+
+    - name: Determine whether Node Exporter binary needs installation or upgrade
+      ansible.builtin.set_fact:
+        ne_needs_install: "{{ (ne_current_ver.rc != 0) or (node_exporter_version not in (ne_current_ver.stdout | default(''))) }}"
+      when: prometheus_install_node_exporter | bool
+
+    - name: Download Node Exporter release archive
+      ansible.builtin.get_url:
+        url: "https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}/node_exporter-{{ node_exporter_version }}.linux-{{ prometheus_arch }}.tar.gz"
+        dest: "/tmp/node_exporter-{{ node_exporter_version }}.tar.gz"
+        mode: "0644"
+      when:
+        - prometheus_install_node_exporter | bool
+        - ne_needs_install | bool
+
+    - name: Extract Node Exporter release archive
+      ansible.builtin.unarchive:
+        src: "/tmp/node_exporter-{{ node_exporter_version }}.tar.gz"
+        dest: /tmp
+        remote_src: true
+      when:
+        - prometheus_install_node_exporter | bool
+        - ne_needs_install | bool
+
+    - name: Install node_exporter binary to /usr/local/bin
+      ansible.builtin.copy:
+        src: "/tmp/node_exporter-{{ node_exporter_version }}.linux-{{ prometheus_arch }}/node_exporter"
+        dest: /usr/local/bin/node_exporter
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+      when:
+        - prometheus_install_node_exporter | bool
+        - ne_needs_install | bool
+      notify: Restart node_exporter
+
+    - name: Clean up temporary Node Exporter download files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/node_exporter-{{ node_exporter_version }}.tar.gz"
+        - "/tmp/node_exporter-{{ node_exporter_version }}.linux-{{ prometheus_arch }}"
+      when:
+        - prometheus_install_node_exporter | bool
+        - ne_needs_install | bool
+
+    # ==================================================================
+    # 5. KONFIGURASI PROMETHEUS & VALIDASI PROMTOOL
+    # ==================================================================
+    - name: Deploy /etc/prometheus/prometheus.yml
+      ansible.builtin.copy:
+        dest: /etc/prometheus/prometheus.yml
+        owner: prometheus
+        group: prometheus
+        mode: "0640"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          global:
+            scrape_interval: {{ prometheus_scrape_interval }}
+            evaluation_interval: {{ prometheus_evaluation_interval }}
+
+          rule_files:
+            - "/etc/prometheus/rules/*.yml"
+
+          scrape_configs:
+            - job_name: "prometheus"
+              static_configs:
+                - targets:
+                    - "{{ prometheus_check_host }}:{{ prometheus_port }}"
+          {% if (prometheus_install_node_exporter | bool) or ((prometheus_node_exporter_targets | length) > 0) %}
+
+            - job_name: "node_exporter"
+              static_configs:
+                - targets:
+          {% for target in prometheus_node_exporter_targets %}
+                    - "{{ target }}"
+          {% endfor %}
+          {% endif %}
+      notify: Reload or restart prometheus
+
+    - name: Validate Prometheus configuration with promtool
+      ansible.builtin.command: /usr/local/bin/promtool check config /etc/prometheus/prometheus.yml
+      register: promtool_check
+      changed_when: false
+
+    # ==================================================================
+    # 6. SERVICE UNIT: SYSTEMD & OPENRC
+    # ==================================================================
+    - name: systemd | Deploy /etc/systemd/system/prometheus.service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/prometheus.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          [Unit]
+          Description=Prometheus Monitoring Server
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          User=prometheus
+          Group=prometheus
+          Type=simple
+          ExecStart=/usr/local/bin/prometheus \
+            --config.file=/etc/prometheus/prometheus.yml \
+            --storage.tsdb.path=/var/lib/prometheus \
+            --storage.tsdb.retention.time={{ prometheus_retention_time }} \
+            --web.listen-address={{ prometheus_bind_host }}:{{ prometheus_port }} \
+            --web.enable-lifecycle
+          ExecReload=/bin/kill -HUP $MAINPID
+          Restart=on-failure
+          RestartSec=5s
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          ReadWritePaths=/var/lib/prometheus
+
+          [Install]
+          WantedBy=multi-user.target
+      when: ansible_service_mgr == "systemd"
+      notify: Restart prometheus
+
+    - name: systemd | Deploy /etc/systemd/system/node_exporter.service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/node_exporter.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          [Unit]
+          Description=Prometheus Node Exporter
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          User=prometheus
+          Group=prometheus
+          Type=simple
+          ExecStart=/usr/local/bin/node_exporter \
+            --web.listen-address={{ node_exporter_bind_host }}:{{ node_exporter_port }}
+          Restart=on-failure
+          RestartSec=5s
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+
+          [Install]
+          WantedBy=multi-user.target
+      when:
+        - ansible_service_mgr == "systemd"
+        - prometheus_install_node_exporter | bool
+      notify: Restart node_exporter
+
+    - name: systemd | Reload systemd daemon
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: ansible_service_mgr == "systemd"
+
+    - name: OpenRC | Deploy /etc/init.d/prometheus
+      ansible.builtin.copy:
+        dest: /etc/init.d/prometheus
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/sbin/openrc-run
+          # Managed by Ansible (Infra-Kit)
+
+          name="prometheus"
+          description="Prometheus Monitoring Server"
+          command="/usr/local/bin/prometheus"
+          command_args="--config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/var/lib/prometheus --storage.tsdb.retention.time={{ prometheus_retention_time }} --web.listen-address={{ prometheus_bind_host }}:{{ prometheus_port }} --web.enable-lifecycle"
+          command_user="prometheus:prometheus"
+          command_background="yes"
+          pidfile="/run/${RC_SVCNAME}.pid"
+
+          depend() {
+            need net
+            after firewall
+          }
+      when: ansible_service_mgr != "systemd"
+      notify: Restart prometheus
+
+    - name: OpenRC | Deploy /etc/init.d/node_exporter
+      ansible.builtin.copy:
+        dest: /etc/init.d/node_exporter
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/sbin/openrc-run
+          # Managed by Ansible (Infra-Kit)
+
+          name="node_exporter"
+          description="Prometheus Node Exporter"
+          command="/usr/local/bin/node_exporter"
+          command_args="--web.listen-address={{ node_exporter_bind_host }}:{{ node_exporter_port }}"
+          command_user="prometheus:prometheus"
+          command_background="yes"
+          pidfile="/run/${RC_SVCNAME}.pid"
+
+          depend() {
+            need net
+            after firewall
+          }
+      when:
+        - ansible_service_mgr != "systemd"
+        - prometheus_install_node_exporter | bool
+      notify: Restart node_exporter
+
+    - name: Enable and start node_exporter service
+      ansible.builtin.service:
+        name: node_exporter
+        enabled: true
+        state: started
+      when: prometheus_install_node_exporter | bool
+
+    - name: Enable and start prometheus service
+      ansible.builtin.service:
+        name: prometheus
+        enabled: true
+        state: started
+
+    - name: Flush handlers to apply Prometheus and Node Exporter changes
+      ansible.builtin.meta: flush_handlers
+
+    # ==================================================================
+    # 7. OPSIONAL: BUKA PORT FIREWALL AKTIF
+    # ==================================================================
+    - name: Build list of firewall TCP ports to open
+      ansible.builtin.set_fact:
+        prom_fw_ports: >-
+          {{
+            ([prometheus_port] if (prometheus_open_firewall | bool) else [])
+            + ([node_exporter_port] if (node_exporter_open_firewall | bool and prometheus_install_node_exporter | bool) else [])
+          }}
+
+    - name: UFW | Allow configured Prometheus/Node Exporter ports if UFW is active
+      ansible.builtin.shell: |
+        if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+          ufw allow {{ item }}/tcp
+        fi
+      loop: "{{ prom_fw_ports }}"
+      when:
+        - (prom_fw_ports | length) > 0
+        - ansible_os_family in ["Debian", "Archlinux"]
+      changed_when: false
+
+    - name: firewalld | Allow configured Prometheus/Node Exporter ports if firewalld is active
+      ansible.builtin.shell: |
+        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+          firewall-cmd --permanent --add-port={{ item }}/tcp
+          firewall-cmd --reload
+        fi
+      loop: "{{ prom_fw_ports }}"
+      when:
+        - (prom_fw_ports | length) > 0
+        - ansible_os_family in ["RedHat", "Suse"]
+      changed_when: false
+
+    - name: nftables | Allow configured Prometheus/Node Exporter ports in infra_kit_filter table
+      ansible.builtin.shell: |
+        if command -v nft >/dev/null 2>&1 && nft list table inet infra_kit_filter >/dev/null 2>&1; then
+          nft list table inet infra_kit_filter | grep -q "tcp dport {{ item }} accept" || \
+            nft add rule inet infra_kit_filter input tcp dport {{ item }} accept
+        fi
+      loop: "{{ prom_fw_ports }}"
+      when:
+        - (prom_fw_ports | length) > 0
+        - ansible_os_family in ["Alpine", "Gentoo"]
+      changed_when: false
+
+    # ==================================================================
+    # 8. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test 1 | Check Prometheus readiness endpoint (/-/ready)
+      ansible.builtin.uri:
+        url: "http://{{ prometheus_check_host }}:{{ prometheus_port }}/-/ready"
+        status_code: 200
+      register: prom_ready
+      retries: 10
+      delay: 2
+      until: prom_ready.status == 200
+
+    - name: Test 2 | Query Prometheus active scrape targets API
+      ansible.builtin.uri:
+        url: "http://{{ prometheus_check_host }}:{{ prometheus_port }}/api/v1/targets"
+        return_content: true
+      register: prom_targets
+      ignore_errors: true
+
+    - name: Test 3 | Check Node Exporter metrics endpoint
+      ansible.builtin.uri:
+        url: "http://{{ node_exporter_check_host }}:{{ node_exporter_port }}/metrics"
+        status_code: 200
+      when: prometheus_install_node_exporter | bool
+      register: ne_metrics
+      retries: 5
+      delay: 2
+      until: ne_metrics.status == 200
+
+    - name: Test 4 | Assert Prometheus and Node Exporter are healthy
+      ansible.builtin.assert:
+        that:
+          - "promtool_check.rc == 0"
+          - "prom_ready.status == 200"
+          - "(not (prometheus_install_node_exporter | bool)) or (ne_metrics.status == 200)"
+        fail_msg: "GAGAL: Self-test Prometheus/Node Exporter tidak lulus."
+        success_msg: "SUKSES: Prometheus (dan Node Exporter) aktif serta siap digunakan."
+
+    - name: Self-Test Summary | Display Prometheus report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[PROMETHEUS REPORT] Host           : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[PROMETHEUS REPORT] Version        : {{ prometheus_version }} (arch={{ prometheus_arch }})"
+          - "[PROMETHEUS REPORT] Listen URL     : http://{{ prometheus_bind_host }}:{{ prometheus_port }}"
+          - "[PROMETHEUS REPORT] TSDB Retention : {{ prometheus_retention_time }}"
+          - "[PROMETHEUS REPORT] Promtool Check : OK ({{ (promtool_check.stdout_lines | default(['SUCCESS'])) | last }})"
+          - "[PROMETHEUS REPORT] Active Targets : {{ (prom_targets.json.data.activeTargets | default([])) | length if (prom_targets is defined and prom_targets.json is defined and prom_targets.json.data is defined) else 'N/A' }}"
+          - "[PROMETHEUS REPORT] Node Exporter  : {{ ('AKTIF v' ~ node_exporter_version ~ ' @ http://' ~ node_exporter_bind_host ~ ':' ~ (node_exporter_port | string)) if (prometheus_install_node_exporter | bool) else 'NONAKTIF' }}"
+          - "[PROMETHEUS REPORT] Firewall Ports : {{ (prom_fw_ports | join(', ')) if ((prom_fw_ports | length) > 0) else 'TIDAK DIUBAH (default bind aman)' }}"
+          - "=================================================================="
+
+  handlers:
+    - name: Restart prometheus
+      ansible.builtin.service:
+        name: prometheus
+        state: restarted
+
+    - name: Reload or restart prometheus
+      ansible.builtin.service:
+        name: prometheus
+        state: restarted
+
+    - name: Restart node_exporter
+      ansible.builtin.service:
+        name: node_exporter
+        state: restarted

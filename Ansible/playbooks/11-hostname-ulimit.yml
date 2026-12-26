@@ -1,0 +1,173 @@
+---
+- name: Stage 11 | Configure Optional Hostname & System ulimit (nofile)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # Default: jangan ubah hostname bawaan VPS. Aktifkan dengan -e "manage_hostname=true"
+    manage_hostname: false
+    target_hostname: "{{ inventory_hostname }}"
+    ulimit_nofile_soft: 65535
+    ulimit_nofile_hard: 65535
+
+  tasks:
+    # ==================================================================
+    # 1. STANDARISASI HOSTNAME (OPSIONAL - NONAKTIF SECARA DEFAULT)
+    # ==================================================================
+    - name: Hostname | Validate target_hostname is not a raw IP address
+      ansible.builtin.assert:
+        that:
+          - "target_hostname is not match('^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$')"
+        fail_msg: "target_hostname tidak boleh berupa IP address mentah. Set target_hostname atau gunakan alias nama host di inventory.ini."
+      when: manage_hostname | bool
+
+    - name: Hostname | Set OS hostname via hostnamectl (systemd)
+      ansible.builtin.command: "hostnamectl set-hostname {{ target_hostname }}"
+      when:
+        - manage_hostname | bool
+        - ansible_service_mgr == "systemd"
+      changed_when: true
+
+    - name: Hostname | Write /etc/hostname (non-systemd)
+      ansible.builtin.copy:
+        dest: /etc/hostname
+        mode: "0644"
+        content: "{{ target_hostname }}\n"
+      when:
+        - manage_hostname | bool
+        - ansible_service_mgr != "systemd"
+
+    - name: Hostname | Apply OS hostname immediately (non-systemd)
+      ansible.builtin.command: "hostname {{ target_hostname }}"
+      when:
+        - manage_hostname | bool
+        - ansible_service_mgr != "systemd"
+      changed_when: true
+
+    - name: Hostname | Update 127.0.1.1 entry in /etc/hosts
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '^127\.0\.1\.1\s+'
+        line: '127.0.1.1 {{ target_hostname }}'
+        state: present
+      when: manage_hostname | bool
+
+    # ==================================================================
+    # 2. BATAS OPEN FILES (ulimit nofile = 65535)
+    # ==================================================================
+    - name: Ensure /etc/security/limits.d directory exists
+      ansible.builtin.file:
+        path: /etc/security/limits.d
+        state: directory
+        mode: "0755"
+
+    - name: PAM | Deploy /etc/security/limits.d/99-infra-kit-nofile.conf
+      ansible.builtin.copy:
+        dest: /etc/security/limits.d/99-infra-kit-nofile.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          *    soft nofile {{ ulimit_nofile_soft }}
+          *    hard nofile {{ ulimit_nofile_hard }}
+          root soft nofile {{ ulimit_nofile_soft }}
+          root hard nofile {{ ulimit_nofile_hard }}
+
+    - name: systemd | Ensure system.conf.d and user.conf.d directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/systemd/system.conf.d
+        - /etc/systemd/user.conf.d
+      when: ansible_service_mgr == "systemd"
+
+    - name: systemd | Deploy DefaultLimitNOFILE drop-in for system manager
+      ansible.builtin.copy:
+        dest: /etc/systemd/system.conf.d/99-infra-kit-limits.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          [Manager]
+          DefaultLimitNOFILE={{ ulimit_nofile_soft }}:{{ ulimit_nofile_hard }}
+      when: ansible_service_mgr == "systemd"
+      register: systemd_sys_limits
+
+    - name: systemd | Deploy DefaultLimitNOFILE drop-in for user manager
+      ansible.builtin.copy:
+        dest: /etc/systemd/user.conf.d/99-infra-kit-limits.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          [Manager]
+          DefaultLimitNOFILE={{ ulimit_nofile_soft }}:{{ ulimit_nofile_hard }}
+      when: ansible_service_mgr == "systemd"
+      register: systemd_usr_limits
+
+    - name: systemd | Re-execute systemd manager to apply DefaultLimitNOFILE
+      ansible.builtin.command: systemctl daemon-reexec
+      when:
+        - ansible_service_mgr == "systemd"
+        - (systemd_sys_limits.changed | default(false)) or (systemd_usr_limits.changed | default(false))
+      changed_when: true
+
+    - name: Alpine OpenRC | Configure rc_ulimit in /etc/rc.conf
+      ansible.builtin.lineinfile:
+        path: /etc/rc.conf
+        regexp: '^#?\s*rc_ulimit='
+        line: 'rc_ulimit="-n {{ ulimit_nofile_hard }}"'
+      when: ansible_os_family == "Alpine"
+
+    # ==================================================================
+    # 3. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test 1 | Read current OS hostname
+      ansible.builtin.command: hostname
+      register: current_hostname_cmd
+      changed_when: false
+
+    - name: Test 1 | Assert hostname matches target_hostname when manage_hostname is enabled
+      ansible.builtin.assert:
+        that:
+          - "current_hostname_cmd.stdout | trim == target_hostname"
+        fail_msg: "GAGAL: Hostname saat ini '{{ current_hostname_cmd.stdout | trim }}' != '{{ target_hostname }}'."
+        success_msg: "SUKSES: Hostname berhasil disamakan menjadi '{{ target_hostname }}'."
+      when: manage_hostname | bool
+
+    - name: Test 2 | Verify PAM nofile drop-in file exists
+      ansible.builtin.stat:
+        path: /etc/security/limits.d/99-infra-kit-nofile.conf
+      register: pam_limits_stat
+
+    - name: Test 2 | Assert PAM nofile drop-in exists
+      ansible.builtin.assert:
+        that:
+          - "pam_limits_stat.stat.exists"
+        fail_msg: "GAGAL: File /etc/security/limits.d/99-infra-kit-nofile.conf tidak ditemukan!"
+        success_msg: "SUKSES: Batas PAM nofile {{ ulimit_nofile_soft }}:{{ ulimit_nofile_hard }} terpasang."
+
+    - name: Test 3 | Check systemd DefaultLimitNOFILE
+      ansible.builtin.command: systemctl show --property=DefaultLimitNOFILE,DefaultLimitNOFILESoft
+      when: ansible_service_mgr == "systemd"
+      register: systemd_nofile_check
+      changed_when: false
+
+    - name: Test 3 | Assert systemd DefaultLimitNOFILE is set to {{ ulimit_nofile_hard }}
+      ansible.builtin.assert:
+        that:
+          - "(ulimit_nofile_hard | string) in systemd_nofile_check.stdout"
+        fail_msg: "GAGAL: DefaultLimitNOFILE systemd belum sesuai! Output: {{ systemd_nofile_check.stdout }}"
+        success_msg: "SUKSES: DefaultLimitNOFILE systemd aktif ({{ ulimit_nofile_hard }})."
+      when: ansible_service_mgr == "systemd"
+
+    - name: Self-Test Summary | Display Hostname & ulimit report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[HOSTNAME & ULIMIT REPORT] Host            : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[HOSTNAME & ULIMIT REPORT] OS Hostname     : {{ current_hostname_cmd.stdout | trim }}"
+          - "[HOSTNAME & ULIMIT REPORT] Hostname Policy : {{ 'DIUBAH KE ' ~ target_hostname if (manage_hostname | bool) else 'DIPERTAHANKAN (manage_hostname=false)' }}"
+          - "[HOSTNAME & ULIMIT REPORT] PAM nofile      : {{ ulimit_nofile_soft }} (soft) / {{ ulimit_nofile_hard }} (hard)"
+          - "[HOSTNAME & ULIMIT REPORT] Service Manager : {{ systemd_nofile_check.stdout_lines if ansible_service_mgr == 'systemd' else ['OpenRC rc_ulimit -n ' ~ (ulimit_nofile_hard | string)] }}"
+          - "=================================================================="

@@ -2,3 +2,4 @@
 *.PDF
 Ansible/inventory.ini
 *.retry
+AGENTS.md

@@ -1,0 +1,171 @@
+---
+- name: Stage 9 | Configure Emergency Swapfile & Memory Tuning
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    swap_file_path: "/swapfile"
+    swap_file_size_mb: 2048
+    vm_swappiness: 10
+    vm_vfs_cache_pressure: 50
+
+  tasks:
+    # ==================================================================
+    # 1. DETEKSI SWAP AKTIF, TIPE VIRTUALISASI & TIPE FILESYSTEM
+    # ==================================================================
+    - name: Check active swap devices or files
+      ansible.builtin.command: swapon --show --noheadings
+      register: active_swap_check
+      changed_when: false
+      failed_when: false
+
+    - name: Detect root filesystem type
+      ansible.builtin.command: stat -f -c %T /
+      register: root_fs_type
+      changed_when: false
+      failed_when: false
+
+    - name: Evaluate whether a new swapfile should be created
+      ansible.builtin.set_fact:
+        has_active_swap: >-
+          {{
+            (active_swap_check.stdout | trim | length > 0) or
+            ((ansible_swaptotal_mb | default(0) | int) > 0)
+          }}
+        is_container_guest: >-
+          {{
+            (ansible_virtualization_role | default('') == 'guest') and
+            (ansible_virtualization_type | default('') in ['docker', 'lxc', 'podman', 'openvz', 'container'])
+          }}
+        swap_unsupported_fs: >-
+          {{
+            (root_fs_type.stdout | default('') | trim | lower) in ['zfs', 'overlayfs', 'tmpfs']
+          }}
+
+    - name: Set swap creation flag
+      ansible.builtin.set_fact:
+        should_create_swap: >-
+          {{
+            (not (has_active_swap | bool)) and
+            (not (is_container_guest | bool)) and
+            (not (swap_unsupported_fs | bool))
+          }}
+
+    # ==================================================================
+    # 2. BUAT & AKTIFKAN SWAPFILE (HANYA JIKA BELUM ADA SWAP)
+    # ==================================================================
+    - name: Btrfs | Create swapfile safely (NoCOW / mkswapfile)
+      ansible.builtin.shell: |
+        if btrfs filesystem mkswapfile --help >/dev/null 2>&1; then
+          btrfs filesystem mkswapfile --size {{ swap_file_size_mb }}m {{ swap_file_path }}
+        else
+          truncate -s 0 {{ swap_file_path }}
+          chattr +C {{ swap_file_path }}
+          dd if=/dev/zero of={{ swap_file_path }} bs=1M count={{ swap_file_size_mb }} status=none
+          chmod 0600 {{ swap_file_path }}
+          mkswap {{ swap_file_path }}
+        fi
+      when:
+        - should_create_swap | bool
+        - "'btrfs' in (root_fs_type.stdout | default('') | lower)"
+      args:
+        creates: "{{ swap_file_path }}"
+
+    - name: Standard FS (ext4/xfs/etc.) | Create swapfile using dd
+      ansible.builtin.shell: |
+        dd if=/dev/zero of={{ swap_file_path }} bs=1M count={{ swap_file_size_mb }} status=none
+        chmod 0600 {{ swap_file_path }}
+        mkswap {{ swap_file_path }}
+      when:
+        - should_create_swap | bool
+        - "'btrfs' not in (root_fs_type.stdout | default('') | lower)"
+      args:
+        creates: "{{ swap_file_path }}"
+
+    - name: Enable newly created swapfile
+      ansible.builtin.command: "swapon {{ swap_file_path }}"
+      when: should_create_swap | bool
+      changed_when: true
+
+    - name: Persist swapfile in /etc/fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '^{{ swap_file_path }}\s+'
+        line: '{{ swap_file_path }} none swap sw 0 0'
+        state: present
+      when: should_create_swap | bool
+
+    # ==================================================================
+    # 3. TUNING VM MEMORY (swappiness & vfs_cache_pressure)
+    # ==================================================================
+    - name: Ensure /etc/sysctl.d directory exists
+      ansible.builtin.file:
+        path: /etc/sysctl.d
+        state: directory
+        mode: "0755"
+
+    - name: Deploy /etc/sysctl.d/98-infra-kit-memory.conf
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/98-infra-kit-memory.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          vm.swappiness = {{ vm_swappiness }}
+          vm.vfs_cache_pressure = {{ vm_vfs_cache_pressure }}
+
+    - name: Apply VM memory tuning immediately
+      ansible.builtin.command: sysctl -e -p /etc/sysctl.d/98-infra-kit-memory.conf
+      changed_when: true
+      ignore_errors: true
+
+    # ==================================================================
+    # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test 1 | Check active swap via swapon --show
+      ansible.builtin.command: swapon --show
+      register: final_swapon
+      changed_when: false
+      failed_when: false
+
+    - name: Test 2 | Check memory summary via free -h
+      ansible.builtin.command: free -h
+      register: final_free
+      changed_when: false
+
+    - name: Test 3 | Check active vm.swappiness and vm.vfs_cache_pressure
+      ansible.builtin.command: sysctl vm.swappiness vm.vfs_cache_pressure
+      register: final_vm_sysctl
+      changed_when: false
+
+    - name: Test | Assert VM memory tuning is active (non-container)
+      ansible.builtin.assert:
+        that:
+          - "'vm.swappiness = ' ~ (vm_swappiness | string) in final_vm_sysctl.stdout"
+          - "'vm.vfs_cache_pressure = ' ~ (vm_vfs_cache_pressure | string) in final_vm_sysctl.stdout"
+        fail_msg: "GAGAL: Tuning memori belum sesuai! Output: {{ final_vm_sysctl.stdout }}"
+        success_msg: "SUKSES: vm.swappiness={{ vm_swappiness }} dan vm.vfs_cache_pressure={{ vm_vfs_cache_pressure }} aktif."
+      when: not (is_container_guest | bool)
+
+    - name: Test | Assert swap is active (non-container & supported filesystem)
+      ansible.builtin.assert:
+        that:
+          - "final_swapon.stdout | trim | length > 0"
+        fail_msg: "GAGAL: Swap tidak aktif pada {{ inventory_hostname }}!"
+        success_msg: "SUKSES: Swap aktif pada {{ inventory_hostname }}."
+      when:
+        - not (is_container_guest | bool)
+        - not (swap_unsupported_fs | bool)
+
+    - name: Self-Test Summary | Display Swap & Memory report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[SWAP & MEMORY REPORT] Host       : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[SWAP & MEMORY REPORT] Root FS    : {{ root_fs_type.stdout | default('unknown') | trim }}"
+          - "[SWAP & MEMORY REPORT] Aksi Swap  : {{ 'DIBUAT BARU ' ~ swap_file_size_mb ~ ' MB' if (should_create_swap | bool) else ('SUDAH ADA SWAP (DIPERTAHANKAN)' if (has_active_swap | bool) else 'DILEWATI (Container/ZFS)') }}"
+          - "[SWAP & MEMORY REPORT] VM Sysctl  : {{ final_vm_sysctl.stdout_lines }}"
+          - "[SWAP & MEMORY REPORT] Swapon     : {{ final_swapon.stdout_lines if final_swapon.stdout | trim | length > 0 else ['Tidak ada swap aktif'] }}"
+          - "[SWAP & MEMORY REPORT] Free -h    :"
+          - "{{ final_free.stdout_lines }}"
+          - "=================================================================="
