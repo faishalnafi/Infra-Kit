@@ -1,10 +1,12 @@
 ---
 # Master Playbook (Standar Korporasi)
-# Menjalankan seluruh tahapan secara berurutan (Stage 1 s.d. Stage 14):
+# Menjalankan seluruh tahapan secara berurutan (Stage 1 s.d. Stage 16):
 # 1-11. Baseline OS, hardening, Fail2ban, unattended-upgrades, tools, firewall, NTP, sysctl, swap, log limits, hostname/ulimit
 # 12.   QEMU Guest Agent (khusus VM KVM/QEMU)
 # 13.   Prometheus + Node Exporter (group [monitoring] jika didefinisikan)
 # 14.   Grafana OSS + auto-provision datasource Prometheus
+# 15.   Auditd (CIS baseline audit rules & batas ukuran log)
+# 16.   Mandatory Access Control (SELinux / AppArmor)
 #
 # Untuk menjalankan terpisah, panggil langsung file di folder playbooks/
 # atau gunakan --tags (mis. --tags monitoring / --skip-tags monitoring).
@@ -60,3 +62,15 @@
   tags:
     - monitoring
     - grafana
+
+- name: Stage 15 | Install & Configure Auditd (CIS Baseline & Log Retention)
+  ansible.builtin.import_playbook: playbooks/15-auditd.yml
+  tags:
+    - security
+    - auditd
+
+- name: Stage 16 | Enforce Mandatory Access Control (SELinux / AppArmor)
+  ansible.builtin.import_playbook: playbooks/16-mac-security.yml
+  tags:
+    - security
+    - mac
