@@ -1,0 +1,159 @@
+---
+- name: Stage 1 | Update Linux Servers (All Major OS Families)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # Pilihan untuk Debian/Ubuntu: safe | full | dist | yes
+    apt_upgrade_type: safe
+    # Ubah menjadi true (atau lewat -e "auto_reboot=true") untuk reboot otomatis jika diperlukan
+    auto_reboot: false
+    reboot_timeout: 300
+    supported_os_families:
+      - Debian
+      - RedHat
+      - Suse
+      - Archlinux
+      - Alpine
+      - Gentoo
+
+  tasks:
+    - name: Verify target OS family is supported
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family in supported_os_families
+        fail_msg: "OS Family '{{ ansible_os_family }}' ({{ ansible_distribution }}) tidak termasuk dalam daftar family yang didukung."
+        success_msg: "OS Terdeteksi: {{ ansible_distribution }} {{ ansible_distribution_version }} (Family: {{ ansible_os_family }}, PkgMgr: {{ ansible_pkg_mgr }})"
+
+    # ------------------------------------------------------------------
+    # 1. Debian Family (Debian, Ubuntu, Linux Mint, Kali, Pop!_OS)
+    # ------------------------------------------------------------------
+    - name: Debian Family | Update apt cache and upgrade packages
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        upgrade: "{{ apt_upgrade_type }}"
+        autoremove: true
+        autoclean: true
+      when: ansible_os_family == "Debian"
+      register: debian_update
+
+    - name: Debian Family | Check if reboot is required
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      when: ansible_os_family == "Debian"
+      register: debian_reboot_required
+
+    # ------------------------------------------------------------------
+    # 2. RedHat Family (RHEL, Rocky, AlmaLinux, CentOS, Fedora, Oracle)
+    # ------------------------------------------------------------------
+    - name: RedHat Family | Upgrade all packages using dnf
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+        update_cache: true
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_pkg_mgr == "dnf"
+      register: rhel_dnf_update
+
+    - name: RedHat Family | Upgrade all packages using yum
+      ansible.builtin.yum:
+        name: "*"
+        state: latest
+        update_cache: true
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_pkg_mgr == "yum"
+      register: rhel_yum_update
+
+    - name: RedHat Family | Check if reboot is required (needs-restarting)
+      ansible.builtin.command: needs-restarting -r
+      when: ansible_os_family == "RedHat"
+      register: rhel_reboot_check
+      failed_when: rhel_reboot_check.rc not in [0, 1]
+      changed_when: false
+      ignore_errors: true
+
+    # ------------------------------------------------------------------
+    # 3. SUSE Family (SLES, openSUSE Leap, openSUSE Tumbleweed)
+    # ------------------------------------------------------------------
+    - name: SUSE Family | Refresh repos and upgrade packages using zypper
+      ansible.builtin.shell: zypper --non-interactive refresh && zypper --non-interactive update
+      when: ansible_os_family == "Suse"
+      register: suse_update
+      changed_when: "'Nothing to do.' not in suse_update.stdout"
+
+    - name: SUSE Family | Check if reboot is required
+      ansible.builtin.command: zypper needs-rebooting
+      when: ansible_os_family == "Suse"
+      register: suse_reboot_check
+      failed_when: suse_reboot_check.rc not in [0, 102]
+      changed_when: false
+      ignore_errors: true
+
+    # ------------------------------------------------------------------
+    # 4. Archlinux Family (Arch Linux, Manjaro, EndeavourOS)
+    # ------------------------------------------------------------------
+    - name: Archlinux Family | Sync database and upgrade packages using pacman
+      ansible.builtin.command: pacman -Syu --noconfirm
+      when: ansible_os_family == "Archlinux"
+      register: arch_update
+      changed_when: "'there is nothing to do' not in arch_update.stdout"
+
+    - name: Archlinux Family | Check if running kernel modules directory still exists
+      ansible.builtin.stat:
+        path: "/usr/lib/modules/{{ ansible_kernel }}"
+      when: ansible_os_family == "Archlinux"
+      register: arch_kernel_dir
+
+    # ------------------------------------------------------------------
+    # 5. Alpine Family (Alpine Linux)
+    # ------------------------------------------------------------------
+    - name: Alpine Family | Update index and upgrade packages using apk
+      ansible.builtin.shell: apk update && apk upgrade --no-cache
+      when: ansible_os_family == "Alpine"
+      register: alpine_update
+      changed_when: "'OK:' in alpine_update.stdout"
+
+    # ------------------------------------------------------------------
+    # 6. Gentoo Family (Gentoo, Funtoo)
+    # ------------------------------------------------------------------
+    - name: Gentoo Family | Sync portage tree and update @world
+      ansible.builtin.shell: emerge --sync && emerge -uDU --with-bdeps=y @world
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_update
+      changed_when: true
+
+    # ------------------------------------------------------------------
+    # Verifikasi, Feedback Terminal & Penanganan Reboot
+    # ------------------------------------------------------------------
+    - name: Evaluate reboot requirement across all families
+      ansible.builtin.set_fact:
+        host_needs_reboot: >-
+          {{
+            (debian_reboot_required.stat.exists | default(false)) or
+            ((rhel_reboot_check.rc | default(0)) == 1) or
+            ((suse_reboot_check.rc | default(0)) == 102) or
+            (ansible_os_family == 'Archlinux' and not (arch_kernel_dir.stat.exists | default(true)))
+          }}
+
+    - name: Self-Test Summary | Display update status in terminal
+      ansible.builtin.debug:
+        msg:
+          - "======================================================"
+          - "[UPDATE RESULT] Host       : {{ inventory_hostname }}"
+          - "[UPDATE RESULT] OS         : {{ ansible_distribution }} {{ ansible_distribution_version }} ({{ ansible_os_family }})"
+          - "[UPDATE RESULT] Kernel     : {{ ansible_kernel }}"
+          - "[UPDATE RESULT] Status     : UPDATE SELESAI & SUKSES"
+          - "[UPDATE RESULT] PerluReboot: {{ 'YA (auto_reboot=' ~ auto_reboot ~ ')' if (host_needs_reboot | bool) else 'TIDAK' }}"
+          - "======================================================"
+
+    - name: Reboot host if required and auto_reboot is enabled
+      ansible.builtin.reboot:
+        msg: "Reboot otomatis oleh Ansible setelah update sistem"
+        reboot_timeout: "{{ reboot_timeout }}"
+      when:
+        - host_needs_reboot | bool
+        - auto_reboot | bool

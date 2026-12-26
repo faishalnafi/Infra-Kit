@@ -1,0 +1,116 @@
+---
+- name: Stage 5 | Install System Monitoring & Diagnostic Tools (All Linux Families)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    monitoring_tools:
+      - htop
+      - ncdu
+      - btop
+      - iotop
+      - nethogs
+      - duf
+      - sysstat
+
+  tasks:
+    # ==================================================================
+    # 1. PERSIAPAN REPOSITORY PER FAMILY
+    # ==================================================================
+    - name: Debian Family | Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: RedHat Family | Ensure epel-release is installed (except Fedora)
+      ansible.builtin.package:
+        name: epel-release
+        state: present
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+      ignore_errors: true
+
+    # ==================================================================
+    # 2. INSTALASI TOOLS PER FAMILY INDUK LINUX
+    # ==================================================================
+    - name: Debian & RedHat Families | Install monitoring tools
+      ansible.builtin.package:
+        name: "{{ item }}"
+        state: present
+      loop: "{{ monitoring_tools }}"
+      when: ansible_os_family in ["Debian", "RedHat"]
+      register: pkg_install_std
+      ignore_errors: true
+
+    - name: SUSE Family | Refresh repos and install monitoring tools via zypper
+      ansible.builtin.shell: "zypper --non-interactive refresh && zypper --non-interactive install -y {{ item }}"
+      loop: "{{ monitoring_tools }}"
+      when: ansible_os_family == "Suse"
+      register: pkg_install_suse
+      ignore_errors: true
+
+    - name: Archlinux Family | Sync and install monitoring tools via pacman
+      ansible.builtin.command: "pacman -Sy --noconfirm --needed {{ monitoring_tools | join(' ') }}"
+      when: ansible_os_family == "Archlinux"
+      register: pkg_install_arch
+      changed_when: "'there is nothing to do' not in pkg_install_arch.stdout"
+      ignore_errors: true
+
+    - name: Alpine Family | Update index and install monitoring tools via apk
+      ansible.builtin.shell: "apk update && apk add --no-cache {{ item }}"
+      loop: "{{ monitoring_tools }}"
+      when: ansible_os_family == "Alpine"
+      register: pkg_install_alpine
+      ignore_errors: true
+
+    - name: Gentoo Family | Install monitoring tools via emerge
+      ansible.builtin.command: "emerge --noreplace {{ item }}"
+      loop: "{{ monitoring_tools }}"
+      when: ansible_os_family == "Gentoo"
+      register: pkg_install_gentoo
+      ignore_errors: true
+
+    # ==================================================================
+    # 3. AKTIFKAN SYSSTAT (SAR) DATA COLLECTION
+    # ==================================================================
+    - name: Debian Family | Enable sysstat data collection in /etc/default/sysstat
+      ansible.builtin.lineinfile:
+        path: /etc/default/sysstat
+        regexp: '^ENABLED='
+        line: 'ENABLED="true"'
+      when: ansible_os_family == "Debian"
+      ignore_errors: true
+
+    - name: Ensure sysstat service is enabled and started (if available)
+      ansible.builtin.service:
+        name: sysstat
+        enabled: true
+        state: started
+      ignore_errors: true
+
+    # ==================================================================
+    # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test | Verify installed binaries on host
+      ansible.builtin.shell: |
+        for tool in htop ncdu btop iotop nethogs duf sar; do
+          if command -v "$tool" >/dev/null 2>&1; then
+            echo "$tool: OK ($(command -v $tool))"
+          else
+            echo "$tool: TIDAK TERSEDIA DI REPO / GAGAL"
+          fi
+        done
+      register: tools_verify
+      changed_when: false
+
+    - name: Self-Test Summary | Display Monitoring Tools report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[TOOLS REPORT] Host : {{ inventory_hostname }} ({{ ansible_distribution }} / {{ ansible_os_family }})"
+          - "[TOOLS REPORT] Hasil Verifikasi Binary:"
+          - "{{ tools_verify.stdout_lines }}"
+          - "=================================================================="
