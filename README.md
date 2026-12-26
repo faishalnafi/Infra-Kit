@@ -11,7 +11,7 @@ Secara standar korporasi (*Separation of Concerns*), playbook **dipisah berdasar
 Ansible/
 ├── ansible.cfg                       # Konfigurasi global + output YAML & timer di terminal
 ├── inventory.ini.example             # Contoh daftar host & kredensial SSH
-├── site.yml                          # Master playbook (menjalankan Stage 1 s.d. Stage 8 berurutan)
+├── site.yml                          # Master playbook (menjalankan Stage 1 s.d. Stage 11 berurutan)
 └── playbooks/
     ├── 01-update-linux.yml           # Stage 1: Update paket seluruh family induk Linux
     ├── 02-system-hardening.yml       # Stage 2: Timezone WIB, user nafi + sudo, & CIS SSH hardening (port 20022)
@@ -20,7 +20,10 @@ Ansible/
     ├── 05-install-monitoring-tools.yml # Stage 5: Instalasi tools monitoring (htop, btop, duf, dll.)
     ├── 06-firewall.yml               # Stage 6: Host firewall default-deny (ufw / firewalld / nftables)
     ├── 07-ntp-chrony.yml             # Stage 7: Sinkronisasi waktu NTP menggunakan Chrony
-    └── 08-kernel-sysctl.yml          # Stage 8: Kernel & network hardening (sysctl & TCP BBR)
+    ├── 08-kernel-sysctl.yml          # Stage 8: Kernel & network hardening (sysctl & TCP BBR)
+    ├── 09-swap-memory.yml            # Stage 9: Swapfile darurat 2 GB & VM memory tuning
+    ├── 10-log-limits.yml             # Stage 10: Batas ukuran log systemd-journald & logrotate
+    └── 11-hostname-ulimit.yml        # Stage 11: Hostname opsional & batas open files (nofile 65535)
 ```
 
 ---
@@ -100,6 +103,21 @@ Ansible/
   - **Proteksi Kernel & Jaringan:** `tcp_syncookies = 1`, `rp_filter = 1`, menonaktifkan ICMP redirect & source routing, `randomize_va_space = 2`, `kptr_restrict = 2`, `dmesg_restrict = 1`, `protected_hardlinks/symlinks = 1`, `suid_dumpable = 0`, dan `fs.file-max = 2097152`.
 - Self-test parameter aktif via `sysctl` + `assert` dan ringkasan `[SYSCTL REPORT]` di terminal.
 
+### 9. `playbooks/09-swap-memory.yml`
+- Membuat `/swapfile` darurat sebesar **2 GB (2048 MB)** **hanya jika** VPS belum memiliki swap aktif (aman untuk `ext4`, `xfs` via `dd`, dan `btrfs` via `mkswapfile`/NoCOW; otomatis dilewati pada container atau filesystem `zfs`).
+- Menambahkan entry permanen di `/etc/fstab` serta mengatur tuning memori di `/etc/sysctl.d/98-infra-kit-memory.conf` (`vm.swappiness = 10` dan `vm.vfs_cache_pressure = 50`).
+- Self-test via `swapon --show`, `free -h`, `sysctl` + `assert` dan ringkasan `[SWAP & MEMORY REPORT]` di terminal.
+
+### 10. `playbooks/10-log-limits.yml`
+- Membatasi ukuran & retensi log `systemd-journald` di `/etc/systemd/journald.conf.d/99-infra-kit-limits.conf` (**`SystemMaxUse=500M`**, **`MaxRetentionSec=1month`**, **`Compress=yes`**), lalu langsung menjalankan `journalctl --vacuum-size=500M --vacuum-time=30d`.
+- Menginstal `logrotate` lintas **6 family induk Linux**, mengaktifkan `compress` di `/etc/logrotate.conf`, serta menyalakan `logrotate.timer` (systemd) atau `crond` (Alpine).
+- Self-test status `systemd-journald`, `journalctl --disk-usage`, dan `logrotate --version` dengan ringkasan `[LOG LIMITS REPORT]` di terminal.
+
+### 11. `playbooks/11-hostname-ulimit.yml`
+- **Hostname (Opsional):** Secara default **tidak mengubah hostname bawaan VPS** (`manage_hostname: false`). Jika ingin menyamakan hostname OS dengan `inventory_hostname` dan memperbarui `/etc/hosts`, jalankan dengan `-e "manage_hostname=true"`.
+- **Open Files (`ulimit` / `nofile`):** Mengatur batas **`65535`** (soft & hard) di PAM (`/etc/security/limits.d/99-infra-kit-nofile.conf`), `systemd` (`DefaultLimitNOFILE=65535:65535` + `daemon-reexec`), dan Alpine OpenRC (`/etc/rc.conf` `rc_ulimit`).
+- Self-test hostname, drop-in PAM, dan `DefaultLimitNOFILE` systemd dengan ringkasan `[HOSTNAME & ULIMIT REPORT]` di terminal.
+
 ---
 
 ## Cara Menjalankan & Memantau Feedback Terminal
@@ -124,6 +142,9 @@ ansible-playbook playbooks/01-update-linux.yml
 
 # Hanya konfigurasi timezone, user, dan SSH hardening
 ansible-playbook playbooks/02-system-hardening.yml
+
+# Sinkronkan hostname OS ke nama host di inventory (opsional, default nonaktif)
+ansible-playbook playbooks/11-hostname-ulimit.yml -e "manage_hostname=true"
 ```
 
 ### Output & Self-Test Otomatis di Terminal
@@ -136,6 +157,9 @@ ansible-playbook playbooks/02-system-hardening.yml
 - **`[FIREWALL REPORT]`**: Backend firewall (`ufw`/`firewalld`/`nftables`), kebijakan *default-deny*, daftar port TCP/UDP yang dibuka, serta output aturan aktif.
 - **`[NTP REPORT]`**: Path konfigurasi Chrony, waktu sistem terbaru, output `chronyc tracking`, dan `chronyc sources`.
 - **`[SYSCTL REPORT]`**: Versi kernel, status TCP BBR (`AKTIF` / `FALLBACK`), serta nilai parameter `sysctl` yang terverifikasi.
+- **`[SWAP & MEMORY REPORT]`**: Tipe root filesystem, aksi swapfile (`DIBUAT BARU` / `DIPERTAHANKAN` / `DILEWATI`), nilai `vm.swappiness`/`vm.vfs_cache_pressure`, `swapon --show`, dan `free -h`.
+- **`[LOG LIMITS REPORT]`**: Konfigurasi `SystemMaxUse`/`MaxRetentionSec`/`Compress`, penggunaan disk `journalctl --disk-usage`, dan versi `logrotate`.
+- **`[HOSTNAME & ULIMIT REPORT]`**: Hostname OS aktif, kebijakan hostname (`DIPERTAHANKAN` / `DIUBAH`), batas PAM `nofile`, dan `DefaultLimitNOFILE` systemd/OpenRC.
 
 ---
 
