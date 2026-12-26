@@ -1,0 +1,167 @@
+---
+- name: Stage 3 | Install & Configure Fail2ban for Crucial Ports
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    fail2ban_ssh_port: 20022
+    fail2ban_bantime: "1h"
+    fail2ban_findtime: "10m"
+    fail2ban_maxretry: 5
+    fail2ban_ignoreip: "127.0.0.1/8 ::1"
+
+  tasks:
+    # ==================================================================
+    # 1. INSTALL FAIL2BAN (SEMUA FAMILY LINUX)
+    # ==================================================================
+    - name: RedHat Family | Ensure epel-release is installed (except Fedora)
+      ansible.builtin.package:
+        name: epel-release
+        state: present
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+      ignore_errors: true
+
+    - name: Install fail2ban package
+      ansible.builtin.package:
+        name: fail2ban
+        state: present
+
+    - name: Debian Family | Install python3-systemd for journald backend support
+      ansible.builtin.apt:
+        name: python3-systemd
+        state: present
+      when:
+        - ansible_os_family == "Debian"
+        - ansible_service_mgr == "systemd"
+      ignore_errors: true
+
+    # ==================================================================
+    # 2. DETEKSI SERVICE KRUSIAL YANG TERPASANG DI SERVER
+    # ==================================================================
+    - name: Check if crucial web/database logs exist on host
+      ansible.builtin.stat:
+        path: "{{ item.log }}"
+      loop:
+        - { name: "nginx", log: "/var/log/nginx/error.log" }
+        - { name: "apache_debian", log: "/var/log/apache2/error.log" }
+        - { name: "apache_redhat", log: "/var/log/httpd/error_log" }
+        - { name: "recidive_log", log: "/var/log/fail2ban.log" }
+      register: crucial_logs_stat
+
+    - name: Map detected crucial service logs
+      ansible.builtin.set_fact:
+        has_nginx_log: "{{ (crucial_logs_stat.results | selectattr('item.name', 'equalto', 'nginx') | first).stat.exists }}"
+        has_apache_deb_log: "{{ (crucial_logs_stat.results | selectattr('item.name', 'equalto', 'apache_debian') | first).stat.exists }}"
+        has_apache_rhel_log: "{{ (crucial_logs_stat.results | selectattr('item.name', 'equalto', 'apache_redhat') | first).stat.exists }}"
+
+    # ==================================================================
+    # 3. KONFIGURASI JAIL.LOCAL (SSH PORT 20022 & PORT KRUSIAL LAINNYA)
+    # ==================================================================
+    - name: Deploy /etc/fail2ban/jail.local
+      ansible.builtin.copy:
+        dest: /etc/fail2ban/jail.local
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          [DEFAULT]
+          ignoreip = {{ fail2ban_ignoreip }}
+          bantime  = {{ fail2ban_bantime }}
+          findtime = {{ fail2ban_findtime }}
+          maxretry = {{ fail2ban_maxretry }}
+          backend  = {{ 'systemd' if ansible_service_mgr == 'systemd' else 'auto' }}
+
+          # --- SSH (Port {{ fail2ban_ssh_port }}) ---
+          [sshd]
+          enabled  = true
+          port     = {{ fail2ban_ssh_port }}
+          maxretry = {{ fail2ban_maxretry }}
+          bantime  = {{ fail2ban_bantime }}
+
+          {% if has_nginx_log %}
+          # --- Nginx HTTP/HTTPS (80, 443) ---
+          [nginx-http-auth]
+          enabled  = true
+          port     = http,https
+          logpath  = /var/log/nginx/error.log
+
+          [nginx-botsearch]
+          enabled  = true
+          port     = http,https
+          logpath  = /var/log/nginx/error.log
+          {% endif %}
+
+          {% if has_apache_deb_log or has_apache_rhel_log %}
+          # --- Apache HTTP/HTTPS (80, 443) ---
+          [apache-auth]
+          enabled  = true
+          port     = http,https
+          logpath  = {{ '/var/log/apache2/error.log' if has_apache_deb_log else '/var/log/httpd/error_log' }}
+          {% endif %}
+
+          # --- Ban Permanen/Lama untuk Penyerang Berulang ---
+          [recidive]
+          enabled  = true
+          logpath  = /var/log/fail2ban.log
+          bantime  = 1w
+          findtime = 1d
+          maxretry = 3
+      notify: Restart fail2ban
+
+    - name: Ensure /var/log/fail2ban.log exists for recidive jail
+      ansible.builtin.file:
+        path: /var/log/fail2ban.log
+        state: touch
+        mode: "0640"
+        modification_time: preserve
+        access_time: preserve
+
+    - name: Enable and start fail2ban service
+      ansible.builtin.service:
+        name: fail2ban
+        state: started
+        enabled: true
+
+    - name: Flush handlers to apply fail2ban configuration
+      ansible.builtin.meta: flush_handlers
+
+    # ==================================================================
+    # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test 1 | Check fail2ban global status
+      ansible.builtin.command: fail2ban-client status
+      register: f2b_global_status
+      changed_when: false
+
+    - name: Test 2 | Check fail2ban sshd jail status
+      ansible.builtin.command: fail2ban-client status sshd
+      register: f2b_sshd_status
+      changed_when: false
+
+    - name: Test 3 | Assert sshd jail is active in fail2ban
+      ansible.builtin.assert:
+        that:
+          - "'sshd' in f2b_global_status.stdout"
+          - "f2b_sshd_status.rc == 0"
+        fail_msg: "GAGAL: Fail2ban jail 'sshd' tidak aktif! Output: {{ f2b_global_status.stdout }}"
+        success_msg: "SUKSES: Fail2ban aktif dan melindungi port krusial (SSH {{ fail2ban_ssh_port }})."
+
+    - name: Self-Test Summary | Display Fail2ban report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[FAIL2BAN REPORT] Host        : {{ inventory_hostname }}"
+          - "[FAIL2BAN REPORT] SSH Port    : {{ fail2ban_ssh_port }} (maxretry={{ fail2ban_maxretry }}, bantime={{ fail2ban_bantime }})"
+          - "[FAIL2BAN REPORT] Active Jails:"
+          - "{{ f2b_global_status.stdout_lines }}"
+          - "[FAIL2BAN REPORT] SSHD Jail   :"
+          - "{{ f2b_sshd_status.stdout_lines }}"
+          - "=================================================================="
+
+  handlers:
+    - name: Restart fail2ban
+      ansible.builtin.service:
+        name: fail2ban
+        state: restarted
