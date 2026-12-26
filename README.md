@@ -8,10 +8,10 @@ Reusable Infrastructure as Code (IaC) templates, automation playbooks, container
 ```text
 Infra-Kit/
 ├── AI-Infra/                         # Blueprint infrastruktur AI/LLM & inference stack
-├── Ansible/                          # Playbook automasi server Linux (Stage 1 s.d. Stage 16)
+├── Ansible/                          # Playbook automasi server Linux (Stage 1 s.d. Stage 22)
 │   ├── ansible.cfg                   # Konfigurasi global Ansible, output YAML & timer
 │   ├── inventory.ini.example         # Template daftar host & kredensial SSH
-│   ├── site.yml                      # Master playbook (orkestrasi Stage 1 s.d. Stage 16)
+│   ├── site.yml                      # Master playbook (orkestrasi baseline Stage 1-16 + opt-in Stage 17-22)
 │   └── playbooks/                    # Playbook modular per siklus hidup server
 ├── Architecture/                     # Diagram topologi, ADR (Architecture Decision Records), & desain sistem
 ├── Databases/                        # Konfigurasi, tuning, & blueprint backup database
@@ -56,6 +56,7 @@ Template inventory menyediakan struktur grup berikut:
 - `[linux:children]` — Grup induk yang menggabungkan `debian` dan `redhat`.
 - `[linux:vars]` — Variabel koneksi bersama (`ansible_user` dan `ansible_ssh_private_key_file`).
 - `[monitoring]` *(opsional, dalam komentar)* — Menentukan host khusus untuk **Stage 13 (Prometheus)** dan **Stage 14 (Grafana)**. Jika grup `[monitoring]` tidak didefinisikan atau dikosongkan, `site.yml` akan memasang Prometheus dan Grafana pada seluruh host yang ditargetkan.
+- `[swarm_managers]` dan `[swarm_workers]` *(opsional, dalam komentar)* — Menentukan peran node untuk **Stage 18 (Docker Swarm)**. Jika tidak didefinisikan, host pertama menjadi Primary Manager dan host lainnya menjadi Worker.
 
 ---
 
@@ -67,7 +68,7 @@ Secara standar (*Separation of Concerns*), playbook **dipisah berdasarkan siklus
 Ansible/
 ├── ansible.cfg                         # Konfigurasi global + output YAML & timer di terminal
 ├── inventory.ini.example               # Contoh daftar host & kredensial SSH
-├── site.yml                            # Master playbook (menjalankan Stage 1 s.d. Stage 16 berurutan)
+├── site.yml                            # Master playbook (Stage 1-16 otomatis, Stage 17-22 opt-in via --tags)
 └── playbooks/
     ├── 01-update-linux.yml             # Stage 1: Update paket seluruh family induk Linux
     ├── 02-system-hardening.yml         # Stage 2: Timezone WIB, user nafi + sudo, & CIS SSH hardening (port 20022)
@@ -84,7 +85,13 @@ Ansible/
     ├── 13-prometheus.yml               # Stage 13: Instalasi & konfigurasi Prometheus 3.x + Node Exporter
     ├── 14-grafana.yml                  # Stage 14: Instalasi & konfigurasi Grafana OSS + datasource Prometheus
     ├── 15-auditd.yml                   # Stage 15: Audit log sistem (auditd) & CIS baseline rules
-    └── 16-mac-security.yml             # Stage 16: Mandatory Access Control (SELinux / AppArmor)
+    ├── 16-mac-security.yml             # Stage 16: Mandatory Access Control (SELinux / AppArmor)
+    ├── 17-docker.yml                   # Stage 17 (Opt-in): Docker Engine & Compose Plugin (6 family Linux)
+    ├── 18-docker-swarm.yml             # Stage 18 (Opt-in): Inisialisasi & join cluster Docker Swarm
+    ├── 19-portainer.yml                # Stage 19 (Opt-in): Portainer CE (Standalone / Swarm)
+    ├── 20-dokploy.yml                  # Stage 20 (Opt-in): Dokploy PaaS (Docker Swarm)
+    ├── 21-aapanel.yml                  # Stage 21 (Opt-in): aaPanel Hosting Control Panel
+    └── 22-cyberpanel.yml               # Stage 22 (Opt-in): CyberPanel (OpenLiteSpeed)
 ```
 
 ---
@@ -240,6 +247,49 @@ Playbook lintas repositori ini mendeteksi `ansible_os_family` secara otomatis da
 - **Variabel penting:** `mac_selinux_mode: "enforcing"`, `mac_selinux_policy: "targeted"`, `mac_ssh_port: 20022`, `mac_apparmor_enforce_profiles: []`.
 - **Tag pada `site.yml`:** `security`, `mac`.
 
+### 17. `playbooks/17-docker.yml` *(Opt-in)*
+- Memasang **Docker Engine**, **containerd**, **Buildx**, dan **Docker Compose Plugin** dari repositori resmi di seluruh **6 family induk Linux** (GPG key di `/etc/apt/keyrings/docker.gpg` pada Debian/Ubuntu).
+- Mengonfigurasi `/etc/docker/daemon.json` dengan rotasi log (`max-size: 50m`, `max-file: 3`) dan memasukkan user non-root (`nafi`) ke grup `docker` jika ada di host.
+- Self-test `docker --version`, `docker compose version`, dan `docker info` (`[DOCKER REPORT]`).
+- **Variabel penting:** `target_hosts`, `docker_users: ["nafi"]`, `docker_log_max_size: "50m"`, `docker_log_max_file: "3"`, `docker_live_restore: true`, `docker_daemon_extra_config: {}`.
+- **Tag pada `site.yml`:** `never`, `docker`.
+
+### 18. `playbooks/18-docker-swarm.yml` *(Opt-in)*
+- Menginisialisasi dan menggabungkan cluster **Docker Swarm** (mendukung multi-node lewat `[swarm_managers]` & `[swarm_workers]` maupun single-node fallback).
+- Otomatis menonaktifkan `live-restore` pada `/etc/docker/daemon.json` bila aktif (karena tidak kompatibel dengan Swarm) dan otomatis membuka port wajib Swarm (**`2377/tcp`**, **`7946/tcp+udp`**, **`4789/udp`**) di firewall aktif (`ufw`/`firewalld`/`nftables`).
+- Mengambil dan menggunakan join token dengan proteksi `no_log: true`.
+- Self-test `Swarm.LocalNodeState == active` & `docker node ls` (`[DOCKER SWARM REPORT]`).
+- **Variabel penting:** `target_hosts`, `swarm_advertise_addr`, `swarm_listen_addr: "0.0.0.0:2377"`, `swarm_open_firewall: true`, `swarm_manager_group: "swarm_managers"`, `swarm_worker_group: "swarm_workers"`.
+- **Tag pada `site.yml`:** `never`, `docker-swarm`.
+
+### 19. `playbooks/19-portainer.yml` *(Opt-in)*
+- Memasang **Portainer CE** (`portainer/portainer-ce:lts`) secara otomatis menyesuaikan mode **Standalone** atau **Swarm** (`portainer_mode: "auto"`, dilengkapi `portainer/agent:lts` di mode Swarm).
+- **Default aman:** UI HTTPS (`9443`) dibatasi ke `127.0.0.1` dan firewall tidak dibuka otomatis (pada mode Swarm juga memasang guard `DOCKER-USER`/`INPUT` non-loopback). Override dengan `-e "portainer_bind_host=0.0.0.0 portainer_open_firewall=true"` bila perlu akses langsung.
+- Self-test API HTTPS `/api/system/status` (`[PORTAINER REPORT]`).
+- **Variabel penting:** `target_hosts`, `portainer_mode: "auto"`, `portainer_image: "portainer/portainer-ce:lts"`, `portainer_agent_image: "portainer/agent:lts"`, `portainer_bind_host: "127.0.0.1"`, `portainer_https_port: 9443`, `portainer_enable_edge: false`, `portainer_edge_port: 8000`, `portainer_open_firewall: false`.
+- **Tag pada `site.yml`:** `never`, `portainer`.
+
+### 20. `playbooks/20-dokploy.yml` *(Opt-in)*
+- Memasang **Dokploy PaaS** secara idempoten (untuk OS family `Debian`/`RedHat` pada arsitektur `x86_64`/`aarch64`), lengkap dengan **deteksi konflik port** `80`, `443`, dan `3000` sebelum instalasi.
+- **Default aman:** port UI `3000` dilindungi dari akses non-loopback (`dokploy_bind_host: "127.0.0.1"`, `dokploy_open_firewall: false`) agar diakses melalui SSH tunnel atau domain reverse proxy.
+- Self-test `docker service ls` & kesiapan HTTP port `3000` (`[DOKPLOY REPORT]`).
+- **Variabel penting:** `target_hosts`, `dokploy_version: "latest"`, `dokploy_advertise_addr`, `dokploy_bind_host: "127.0.0.1"`, `dokploy_port: 3000`, `dokploy_open_firewall: false`, `dokploy_skip_conflict_check: false`.
+- **Tag pada `site.yml`:** `never`, `dokploy`.
+
+### 21. `playbooks/21-aapanel.yml` *(Opt-in)*
+- Memasang **aaPanel** secara *unattended* pada VPS bersih dengan **validasi OS resmi** (`Ubuntu 20/22/24/26`, `Debian 11/12/13`, `AlmaLinux/Rocky/RHEL/CentOS 8/9/10`) dan **guard anti-bentrok** (menolak jika Nginx, Apache, OpenLiteSpeed, CyberPanel, Dokploy, atau port `80/443` sudah terpakai).
+- Mendukung konfigurasi username/password opsional melalui `-e` atau Vault (`no_log: true`), tanpa pernah mencetak password ke output Ansible.
+- Self-test binary `BT-Panel`, status service `bt`, dan URL akses ter-sanitasi (`[AAPANEL REPORT]`).
+- **Variabel penting:** `target_hosts`, `aapanel_admin_user: ""`, `aapanel_admin_password: ""`, `aapanel_open_firewall: false`, `aapanel_skip_conflict_check: false`.
+- **Tag pada `site.yml`:** `never`, `aapanel`.
+
+### 22. `playbooks/22-cyberpanel.yml` *(Opt-in)*
+- Memasang **CyberPanel (OpenLiteSpeed)** secara *unattended* pada VPS bersih dengan **validasi OS resmi** (`Ubuntu 20/22/24`, `AlmaLinux/Rocky/RHEL 8/9`, `CloudLinux 8` — otomatis menolak Debian/Arch/Alpine/Gentoo/SUSE) dan **guard anti-bentrok**.
+- Secara default menggunakan opsi `-p r` (password acak aman tersimpan di `/root/.litespeed_password` pada server) atau override aman melalui `-e "cyberpanel_admin_password=..."` (`no_log: true`).
+- Self-test service `lscpd` + `lshttpd`/`lsws` dan endpoint HTTPS port `8090` (`[CYBERPANEL REPORT]`).
+- **Variabel penting:** `target_hosts`, `cyberpanel_webserver: "ols"`, `cyberpanel_install_full_services: "y"`, `cyberpanel_remote_mysql: "n"`, `cyberpanel_install_memcached: "y"`, `cyberpanel_install_redis: "y"`, `cyberpanel_admin_email: "admin@cyberpanel.net"`, `cyberpanel_admin_password: ""`, `cyberpanel_port: 8090`, `cyberpanel_open_firewall: false`, `cyberpanel_skip_conflict_check: false`.
+- **Tag pada `site.yml`:** `never`, `cyberpanel`.
+
 ---
 
 ## Cara Menjalankan & Memantau Feedback Terminal
@@ -290,21 +340,36 @@ ansible-playbook site.yml --skip-tags monitoring
 ansible-playbook playbooks/15-auditd.yml
 ansible-playbook playbooks/16-mac-security.yml
 ansible-playbook site.yml --tags security
+
+# Instalasi modular opsional (pilih salah satu sesuai kebutuhan server)
+ansible-playbook playbooks/17-docker.yml
+ansible-playbook playbooks/18-docker-swarm.yml
+ansible-playbook playbooks/19-portainer.yml
+ansible-playbook playbooks/20-dokploy.yml
+ansible-playbook playbooks/21-aapanel.yml
+ansible-playbook playbooks/22-cyberpanel.yml
+
+# Atau panggil langsung melalui site.yml menggunakan tag opt-in
+ansible-playbook site.yml --tags docker,docker-swarm,portainer
+ansible-playbook site.yml --tags dokploy
+ansible-playbook site.yml --tags aapanel
+ansible-playbook site.yml --tags cyberpanel
 ```
 
-### Mengakses Prometheus & Grafana via SSH Port Forwarding
-Karena default kedua layanan hanya *bind* ke `127.0.0.1`, gunakan SSH tunnel dari mesin lokal:
+### Mengakses Layanan Internal via SSH Port Forwarding
+Karena default layanan internal (`Grafana`, `Prometheus`, `Portainer`, `Dokploy`) hanya dibuka pada `127.0.0.1`, gunakan SSH tunnel dari mesin lokal:
 
 ```bash
-ssh -p 20022 -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 nafi@<SERVER_IP>
+ssh -p 20022 -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 -L 9443:127.0.0.1:9443 nafi@<SERVER_IP>
 ```
 
 Setelah tunnel aktif, buka:
-- **Grafana:** `http://127.0.0.1:3000`
+- **Grafana / Dokploy:** `http://127.0.0.1:3000`
 - **Prometheus:** `http://127.0.0.1:9090`
+- **Portainer CE (HTTPS):** `https://127.0.0.1:9443`
 
 ### Output & Self-Test Otomatis di Terminal
-`ansible.cfg` sudah mengaktifkan `stdout_callback = yaml` serta `profile_tasks` dan `timer`. Seluruh 16 playbook menjalankan **Self-Test (`assert` + `debug`)** di akhir eksekusi sehingga hasil verifikasi langsung terlihat di terminal:
+`ansible.cfg` sudah mengaktifkan `stdout_callback = yaml` serta `profile_tasks` dan `timer`. Seluruh 22 playbook menjalankan **Self-Test (`assert` + `debug`)** di akhir eksekusi sehingga hasil verifikasi langsung terlihat di terminal:
 1. **`[UPDATE RESULT]`**: Hostname, OS & versi, kernel aktif, status update, dan status perlu reboot atau tidak.
 2. **`[HARDENING REPORT]`**:
    - `Test 1`: Verifikasi `date +"%Z %z"` bernilai `WIB +0700`.
@@ -324,6 +389,12 @@ Setelah tunnel aktif, buka:
 14. **`[GRAFANA REPORT]`**: Versi Grafana, status database (`ok`), URL listen, lokasi `grafana.ini`, URL datasource Prometheus yang diprovisioning, dan status port firewall.
 15. **`[AUDITD REPORT]`**: Batas log (`50 MB x 5`), status service `auditd`, jumlah rule CIS yang termuat (`auditctl -l`), dan status kernel audit (`auditctl -s`).
 16. **`[MAC REPORT]`**: Engine MAC (`SELinux` / `AppArmor` / `LSM Check`), daftar kernel LSM aktif, serta status mode runtime & konfigurasi persisten.
+17. **`[DOCKER REPORT]`**: Versi Docker Engine, versi Docker Compose, info driver storage/cgroup, daftar user grup `docker`, dan konfigurasi rotasi log.
+18. **`[DOCKER SWARM REPORT]`**: Peran node (`Primary Manager`/`Manager`/`Worker`), `advertise_addr`, status Swarm aktif, status port firewall Swarm, dan daftar node (`docker node ls`).
+19. **`[PORTAINER REPORT]`**: Mode deployment (`STANDALONE`/`SWARM`), image, versi API Portainer, URL listen HTTPS (`9443`), dan status firewall.
+20. **`[DOKPLOY REPORT]`**: `advertise_addr`, status HTTP UI (`3000`), status guard firewall/localhost, dan daftar layanan Swarm `dokploy`.
+21. **`[AAPANEL REPORT]`**: Port panel terdeteksi, status layanan `bt`, serta info URL akses tanpa mengekspos password.
+22. **`[CYBERPANEL REPORT]`**: Status OpenLiteSpeed (`lscpd` + `lshttpd`/`lsws`), URL HTTPS (`8090`), status kredensial, dan status firewall.
 
 ---
 
