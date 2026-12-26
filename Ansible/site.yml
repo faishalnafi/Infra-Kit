@@ -20,3 +20,12 @@
 
 - name: Stage 5 | Install Monitoring & Diagnostic Tools (All Linux Families)
   ansible.builtin.import_playbook: playbooks/05-install-monitoring-tools.yml
+
+- name: Stage 6 | Configure Host Firewall (Default-Deny)
+  ansible.builtin.import_playbook: playbooks/06-firewall.yml
+
+- name: Stage 7 | Configure NTP Time Synchronization (Chrony)
+  ansible.builtin.import_playbook: playbooks/07-ntp-chrony.yml
+
+- name: Stage 8 | Apply Kernel & Network Hardening (sysctl & TCP BBR)
+  ansible.builtin.import_playbook: playbooks/08-kernel-sysctl.yml
