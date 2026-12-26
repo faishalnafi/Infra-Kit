@@ -7,6 +7,12 @@
   vars:
     target_timezone: "Asia/Jakarta"
     ssh_target_port: 20022
+    ssh_max_auth_tries: 3
+    ssh_login_grace_time: 30
+    ssh_client_alive_interval: 300
+    ssh_client_alive_count_max: 2
+    ssh_allow_tcp_forwarding: "yes"
+    ssh_password_authentication: "yes"
     primary_user: "nafi"
     # Catatan: Jangan hardcode password di repo! Gunakan ansible-vault atau pass via -e "primary_user_password=..."
     primary_user_password: ""
@@ -183,9 +189,17 @@
           Port {{ ssh_target_port }}
           PermitRootLogin no
           PubkeyAuthentication yes
-          PasswordAuthentication yes
-          KbdInteractiveAuthentication yes
+          PasswordAuthentication {{ ssh_password_authentication }}
+          KbdInteractiveAuthentication {{ ssh_password_authentication }}
           PermitEmptyPasswords no
+          MaxAuthTries {{ ssh_max_auth_tries }}
+          LoginGraceTime {{ ssh_login_grace_time }}
+          ClientAliveInterval {{ ssh_client_alive_interval }}
+          ClientAliveCountMax {{ ssh_client_alive_count_max }}
+          X11Forwarding no
+          AllowTcpForwarding {{ ssh_allow_tcp_forwarding }}
+          AllowAgentForwarding no
+          MaxSessions 10
           AllowUsers {{ existing_allowed_users | join(' ') }}
 
     - name: Phase 1 | Restart SSH service to listen on port {{ ssh_target_port }}
@@ -234,9 +248,17 @@
           Port {{ ssh_target_port }}
           PermitRootLogin no
           PubkeyAuthentication yes
-          PasswordAuthentication yes
-          KbdInteractiveAuthentication yes
+          PasswordAuthentication {{ ssh_password_authentication }}
+          KbdInteractiveAuthentication {{ ssh_password_authentication }}
           PermitEmptyPasswords no
+          MaxAuthTries {{ ssh_max_auth_tries }}
+          LoginGraceTime {{ ssh_login_grace_time }}
+          ClientAliveInterval {{ ssh_client_alive_interval }}
+          ClientAliveCountMax {{ ssh_client_alive_count_max }}
+          X11Forwarding no
+          AllowTcpForwarding {{ ssh_allow_tcp_forwarding }}
+          AllowAgentForwarding no
+          MaxSessions 10
           AllowUsers {{ existing_allowed_users | join(' ') }}
 
     - name: Phase 2 | Restart SSH service after removing port 22
@@ -286,7 +308,7 @@
         success_msg: "SUKSES: {{ test_user_id.stdout }}"
 
     - name: Test 3 | Validate SSH effective configuration via sshd -T
-      ansible.builtin.shell: "sshd -T | grep -E '^(port|permitrootlogin|pubkeyauthentication|passwordauthentication|allowusers) '"
+      ansible.builtin.shell: "sshd -T | grep -E '^(port|permitrootlogin|pubkeyauthentication|passwordauthentication|maxauthtries|logingracetime|clientaliveinterval|clientalivecountmax|x11forwarding|allowtcpforwarding|allowusers) '"
       register: test_sshd_effective
       changed_when: false
 
@@ -297,10 +319,13 @@
           - "'port 22' not in test_sshd_effective.stdout_lines"
           - "'permitrootlogin no' in test_sshd_effective.stdout"
           - "'pubkeyauthentication yes' in test_sshd_effective.stdout"
-          - "'passwordauthentication yes' in test_sshd_effective.stdout"
+          - "'passwordauthentication ' ~ (ssh_password_authentication | lower) in test_sshd_effective.stdout"
+          - "'maxauthtries ' ~ (ssh_max_auth_tries | string) in test_sshd_effective.stdout"
+          - "'x11forwarding no' in test_sshd_effective.stdout"
+          - "'allowtcpforwarding ' ~ (ssh_allow_tcp_forwarding | lower) in test_sshd_effective.stdout"
           - "primary_user in test_sshd_effective.stdout"
         fail_msg: "GAGAL: Konfigurasi SSH belum sesuai: {{ test_sshd_effective.stdout }}"
-        success_msg: "SUKSES: SSH hardening & port {{ ssh_target_port }} aktif (port 22 nonaktif)."
+        success_msg: "SUKSES: SSH hardening (CIS) & port {{ ssh_target_port }} aktif (port 22 nonaktif)."
 
     - name: Self-Test Summary | Display complete verification report in terminal
       ansible.builtin.debug:
