@@ -1,10 +1,10 @@
 ---
 # Master Playbook (Standar Korporasi)
-# Menjalankan seluruh tahapan secara berurutan (Stage 1 s.d. Stage 11):
-# 1-8. Baseline OS, hardening, Fail2ban, unattended-upgrades, tools, firewall, NTP, sysctl
-# 9.   QEMU Guest Agent (khusus VM KVM/QEMU)
-# 10.  Prometheus + Node Exporter (group [monitoring] jika didefinisikan)
-# 11.  Grafana OSS + auto-provision datasource Prometheus
+# Menjalankan seluruh tahapan secara berurutan (Stage 1 s.d. Stage 14):
+# 1-11. Baseline OS, hardening, Fail2ban, unattended-upgrades, tools, firewall, NTP, sysctl, swap, log limits, hostname/ulimit
+# 12.   QEMU Guest Agent (khusus VM KVM/QEMU)
+# 13.   Prometheus + Node Exporter (group [monitoring] jika didefinisikan)
+# 14.   Grafana OSS + auto-provision datasource Prometheus
 #
 # Untuk menjalankan terpisah, panggil langsung file di folder playbooks/
 # atau gunakan --tags (mis. --tags monitoring / --skip-tags monitoring).
@@ -33,25 +33,6 @@
 - name: Stage 8 | Apply Kernel & Network Hardening (sysctl & TCP BBR)
   ansible.builtin.import_playbook: playbooks/08-kernel-sysctl.yml
 
-- name: Stage 9 | Install & Enable QEMU Guest Agent (KVM/QEMU VMs)
-  ansible.builtin.import_playbook: playbooks/09-qemu-guest-agent.yml
-  tags:
-    - qemu-guest-agent
-
-- name: Stage 10 | Install & Configure Prometheus & Node Exporter
-  ansible.builtin.import_playbook: playbooks/10-prometheus.yml
-  when: "(groups.get('monitoring', []) | length == 0) or (inventory_hostname in groups.get('monitoring', []))"
-  tags:
-    - monitoring
-    - prometheus
-
-- name: Stage 11 | Install & Configure Grafana OSS (with Prometheus Datasource)
-  ansible.builtin.import_playbook: playbooks/11-grafana.yml
-  when: "(groups.get('monitoring', []) | length == 0) or (inventory_hostname in groups.get('monitoring', []))"
-  tags:
-    - monitoring
-    - grafana
-
 - name: Stage 9 | Configure Emergency Swapfile & Memory Tuning
   ansible.builtin.import_playbook: playbooks/09-swap-memory.yml
 
@@ -60,3 +41,22 @@
 
 - name: Stage 11 | Configure Optional Hostname & System ulimit (nofile)
   ansible.builtin.import_playbook: playbooks/11-hostname-ulimit.yml
+
+- name: Stage 12 | Install & Enable QEMU Guest Agent (KVM/QEMU VMs)
+  ansible.builtin.import_playbook: playbooks/12-qemu-guest-agent.yml
+  tags:
+    - qemu-guest-agent
+
+- name: Stage 13 | Install & Configure Prometheus & Node Exporter
+  ansible.builtin.import_playbook: playbooks/13-prometheus.yml
+  when: "(groups.get('monitoring', []) | length == 0) or (inventory_hostname in groups.get('monitoring', []))"
+  tags:
+    - monitoring
+    - prometheus
+
+- name: Stage 14 | Install & Configure Grafana OSS (with Prometheus Datasource)
+  ansible.builtin.import_playbook: playbooks/14-grafana.yml
+  when: "(groups.get('monitoring', []) | length == 0) or (inventory_hostname in groups.get('monitoring', []))"
+  tags:
+    - monitoring
+    - grafana
