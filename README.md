@@ -7,13 +7,27 @@ Reusable Infrastructure as Code (IaC) templates, automation playbooks, container
 
 ```text
 Infra-Kit/
+├── AI-Infra/                         # Blueprint infrastruktur AI/LLM & inference stack
 ├── Ansible/                          # Playbook automasi server Linux (Stage 1 s.d. Stage 16)
 │   ├── ansible.cfg                   # Konfigurasi global Ansible, output YAML & timer
 │   ├── inventory.ini.example         # Template daftar host & kredensial SSH
 │   ├── site.yml                      # Master playbook (orkestrasi Stage 1 s.d. Stage 16)
 │   └── playbooks/                    # Playbook modular per siklus hidup server
-├── Terraform/                        # Direktori modul Terraform/OpenTofu (belum berisi modul)
-├── .gitignore                        # Daftar file lokal yang dikecualikan dari Git
+├── Architecture/                     # Diagram topologi, ADR (Architecture Decision Records), & desain sistem
+├── Databases/                        # Konfigurasi, tuning, & blueprint backup database
+│   └── postgresql/                   # Blueprint PostgreSQL 17
+├── Docker/                           # Stack container & template Docker Compose
+├── Observability/                    # Konfigurasi monitoring, alerting, & telemetry
+│   ├── grafana/                      # Dashboard & provisioning Grafana
+│   ├── otel/                         # Konfigurasi OpenTelemetry Collector
+│   └── prometheus/                   # Alert rules & scrape config Prometheus
+├── Scripts/                          # Utilitas shell script administrasi & recovery Linux
+├── Terraform/                        # Direktori IaC Terraform/OpenTofu
+│   ├── bootstrap/                    # Konfigurasi remote state backend & locking
+│   ├── environments/                 # Konfigurasi per lingkungan (dev, staging, prod)
+│   └── modules/                      # Modul Terraform/OpenTofu yang reusable
+├── Tools/                            # Utilitas CLI & exporter infrastruktur (mis. berbasis Go)
+├── .gitignore                        # Daftar file lokal/rahasia/state yang dikecualikan dari Git
 ├── LICENSE                           # Lisensi MIT
 └── README.md                         # Dokumentasi utama repositori
 ```
