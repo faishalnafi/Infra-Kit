@@ -1,0 +1,288 @@
+---
+- name: Stage 8 | Install System Monitoring & Diagnostic Tools + Configure sysstat (All 6 OS Families)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # Core tools tersedia luas di repo standar semua family + EPEL.
+    monitoring_core_tools:
+      - htop
+      - ncdu
+      - iotop
+      - nethogs
+      - sysstat
+    # Extra tools modern (tersedia di Ubuntu 22.04+, Debian 12+, EPEL9, Arch, Gentoo, Tumbleweed).
+    monitoring_extra_tools:
+      - btop
+      - duf
+    # Set true (-e "monitoring_tools_strict=true") jika ingin gagal bila extra tools tidak ada di repo OS.
+    monitoring_tools_strict: false
+    gentoo_pkg_map:
+      htop: "sys-process/htop"
+      ncdu: "sys-fs/ncdu"
+      btop: "sys-process/btop"
+      iotop: "sys-process/iotop"
+      nethogs: "net-analyzer/nethogs"
+      duf: "sys-fs/duf"
+      sysstat: "app-admin/sysstat"
+
+  tasks:
+    # ==================================================================
+    # 1. PREFLIGHT REPOSITORY (TANPA DUPLIKASI INSTALASI EPEL)
+    # ==================================================================
+    - name: RedHat Family | Verify EPEL repository is already enabled (except Fedora)
+      ansible.builtin.shell: |
+        if command -v dnf >/dev/null 2>&1; then
+          dnf repolist --enabled | grep -qi epel
+        else
+          yum repolist enabled | grep -qi epel
+        fi
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+      register: epel_preflight
+      failed_when: false
+      changed_when: false
+
+    - name: RedHat Family | Assert EPEL repository is available before installing tools
+      ansible.builtin.assert:
+        that:
+          - epel_preflight.rc == 0
+        fail_msg: "GAGAL: Repositori EPEL belum aktif pada {{ inventory_hostname }}. Jalankan playbooks/02-epel-repo.yml terlebih dahulu."
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+
+    # ==================================================================
+    # 2. INSTALASI CORE TOOLS (WAJIB BERHASIL)
+    # ==================================================================
+    - name: Debian Family | Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: Debian & RedHat Families | Install core monitoring tools
+      ansible.builtin.package:
+        name: "{{ monitoring_core_tools }}"
+        state: present
+      when: ansible_os_family in ["Debian", "RedHat"]
+
+    - name: SUSE Family | Refresh repos and install core monitoring tools via zypper
+      ansible.builtin.shell: "zypper --non-interactive refresh >/dev/null && zypper --non-interactive install -y {{ monitoring_core_tools | join(' ') }}"
+      when: ansible_os_family == "Suse"
+      register: suse_core_install
+      changed_when: "'Nothing to do.' not in suse_core_install.stdout"
+
+    - name: Archlinux Family | Sync and install core monitoring tools via pacman
+      ansible.builtin.command: "pacman -Sy --noconfirm --needed {{ monitoring_core_tools | join(' ') }}"
+      when: ansible_os_family == "Archlinux"
+      register: arch_core_install
+      changed_when: "'there is nothing to do' not in arch_core_install.stdout"
+
+    - name: Alpine Family | Update index and install core monitoring tools via apk
+      ansible.builtin.shell: "apk update >/dev/null && apk add --no-cache {{ monitoring_core_tools | join(' ') }}"
+      when: ansible_os_family == "Alpine"
+      register: alpine_core_install
+      changed_when: "'Installing' in alpine_core_install.stdout"
+
+    - name: Gentoo Family | Install core monitoring tools via emerge
+      ansible.builtin.command: "emerge --noreplace {{ monitoring_core_tools | map('extract', gentoo_pkg_map) | join(' ') }}"
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_core_install
+      changed_when: "'>>> Installing' in gentoo_core_install.stdout"
+
+    # ==================================================================
+    # 3. INSTALASI EXTRA TOOLS (btop, duf)
+    # ==================================================================
+    - name: Debian & RedHat Families | Install extra monitoring tools
+      ansible.builtin.package:
+        name: "{{ item }}"
+        state: present
+      loop: "{{ monitoring_extra_tools }}"
+      when: ansible_os_family in ["Debian", "RedHat"]
+      failed_when: monitoring_tools_strict | bool
+
+    - name: SUSE Family | Install extra monitoring tools via zypper
+      ansible.builtin.command: "zypper --non-interactive install -y {{ item }}"
+      loop: "{{ monitoring_extra_tools }}"
+      when: ansible_os_family == "Suse"
+      register: suse_extra_install
+      changed_when: "'Nothing to do.' not in suse_extra_install.stdout"
+      failed_when: (monitoring_tools_strict | bool) and (suse_extra_install.rc != 0)
+
+    - name: Archlinux Family | Install extra monitoring tools via pacman
+      ansible.builtin.command: "pacman -S --noconfirm --needed {{ item }}"
+      loop: "{{ monitoring_extra_tools }}"
+      when: ansible_os_family == "Archlinux"
+      register: arch_extra_install
+      changed_when: "'there is nothing to do' not in arch_extra_install.stdout"
+      failed_when: (monitoring_tools_strict | bool) and (arch_extra_install.rc != 0)
+
+    - name: Alpine Family | Install extra monitoring tools via apk
+      ansible.builtin.command: "apk add --no-cache {{ item }}"
+      loop: "{{ monitoring_extra_tools }}"
+      when: ansible_os_family == "Alpine"
+      register: alpine_extra_install
+      changed_when: "'Installing' in alpine_extra_install.stdout"
+      failed_when: (monitoring_tools_strict | bool) and (alpine_extra_install.rc != 0)
+
+    - name: Gentoo Family | Install extra monitoring tools via emerge
+      ansible.builtin.command: "emerge --noreplace {{ gentoo_pkg_map[item] }}"
+      loop: "{{ monitoring_extra_tools }}"
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_extra_install
+      changed_when: "'>>> Installing' in gentoo_extra_install.stdout"
+      failed_when: (monitoring_tools_strict | bool) and (gentoo_extra_install.rc != 0)
+
+    # ==================================================================
+    # 4. KONFIGURASI & AKTIVASI DAEMON / COLLECTOR SYSSTAT (SAR)
+    # ==================================================================
+    - name: Debian Family | Enable sysstat data collection in /etc/default/sysstat
+      ansible.builtin.lineinfile:
+        path: /etc/default/sysstat
+        regexp: '^#?\s*ENABLED='
+        line: 'ENABLED="true"'
+      when: ansible_os_family == "Debian"
+      notify: Restart sysstat
+
+    - name: systemd | Check available sysstat service and timer units
+      ansible.builtin.shell: |
+        systemctl list-unit-files 'sysstat*' --no-legend | awk '{print $1}'
+      when: ansible_service_mgr == "systemd"
+      register: sysstat_systemd_units
+      changed_when: false
+
+    - name: systemd | Enable and start sysstat service and timers when present
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop: "{{ sysstat_systemd_units.stdout_lines | default([]) | select('match', '^sysstat(-collect\\.timer|-summary\\.timer|\\.service)$') | list }}"
+      when:
+        - ansible_service_mgr == "systemd"
+        - (sysstat_systemd_units.stdout_lines | default([]) | length) > 0
+
+    - name: Gentoo OpenRC | Enable and start sysstat service if present
+      ansible.builtin.service:
+        name: sysstat
+        enabled: true
+        state: started
+      when:
+        - ansible_os_family == "Gentoo"
+        - ansible_service_mgr != "systemd"
+
+    - name: Alpine Family | Create periodic 15-min sysstat collector (sa1)
+      ansible.builtin.copy:
+        dest: /etc/periodic/15min/sysstat
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # Managed by Ansible (Infra-Kit)
+          if [ -x /usr/lib/sa/sa1 ]; then
+            exec /usr/lib/sa/sa1 1 1
+          elif [ -x /usr/lib/sysstat/sa1 ]; then
+            exec /usr/lib/sysstat/sa1 1 1
+          fi
+      when: ansible_os_family == "Alpine"
+
+    - name: Alpine Family | Create periodic daily sysstat summary (sa2)
+      ansible.builtin.copy:
+        dest: /etc/periodic/daily/sysstat
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # Managed by Ansible (Infra-Kit)
+          if [ -x /usr/lib/sa/sa2 ]; then
+            exec /usr/lib/sa/sa2 -A
+          elif [ -x /usr/lib/sysstat/sa2 ]; then
+            exec /usr/lib/sysstat/sa2 -A
+          fi
+      when: ansible_os_family == "Alpine"
+
+    - name: Alpine Family | Ensure crond is running for periodic sysstat collection
+      ansible.builtin.service:
+        name: crond
+        enabled: true
+        state: started
+      when: ansible_os_family == "Alpine"
+
+    - name: Flush handlers to apply sysstat changes
+      ansible.builtin.meta: flush_handlers
+
+    # ==================================================================
+    # 5. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test 1 | Verify core binaries exist (htop, ncdu, iotop, nethogs, sar)
+      ansible.builtin.shell: |
+        missing=""
+        for tool in htop ncdu iotop nethogs sar; do
+          if command -v "$tool" >/dev/null 2>&1; then
+            echo "$tool: OK ($(command -v $tool))"
+          else
+            echo "$tool: MISSING"
+            missing="$missing $tool"
+          fi
+        done
+        if [ -n "$missing" ]; then
+          exit 1
+        fi
+      register: core_tools_verify
+      changed_when: false
+
+    - name: Test 2 | Verify extra binaries status (btop, duf)
+      ansible.builtin.shell: |
+        for tool in btop duf; do
+          if command -v "$tool" >/dev/null 2>&1; then
+            echo "$tool: OK ($(command -v $tool))"
+          else
+            echo "$tool: TIDAK TERSEDIA DI REPO STANDAR"
+          fi
+        done
+      register: extra_tools_verify
+      changed_when: false
+
+    - name: Test 3 | Verify sar binary executes cleanly
+      ansible.builtin.command: sar 1 1
+      register: sar_exec_test
+      changed_when: false
+
+    - name: Test 4 | Check sysstat runtime collector status
+      ansible.builtin.shell: |
+        if command -v systemctl >/dev/null 2>&1; then
+          systemctl is-active sysstat || systemctl is-active sysstat-collect.timer
+        elif [ -f /etc/alpine-release ]; then
+          rc-service crond status && test -x /etc/periodic/15min/sysstat
+        else
+          rc-service sysstat status
+        fi
+      register: sysstat_runtime_test
+      changed_when: false
+
+    - name: Test 5 | Assert core tools, sar execution, and sysstat collector are active
+      ansible.builtin.assert:
+        that:
+          - "core_tools_verify.rc == 0"
+          - "sar_exec_test.rc == 0"
+          - "sysstat_runtime_test.rc == 0"
+        fail_msg: "GAGAL: Tool inti atau collector sysstat belum berfungsi normal!"
+        success_msg: "SUKSES: Seluruh tool monitoring inti dan collector sysstat aktif."
+
+    - name: Self-Test Summary | Display Monitoring Tools report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[TOOLS REPORT] Host : {{ inventory_hostname }} ({{ ansible_distribution }} / {{ ansible_os_family }})"
+          - "[TOOLS REPORT] Core Binaries:"
+          - "{{ core_tools_verify.stdout_lines }}"
+          - "[TOOLS REPORT] Extra Binaries:"
+          - "{{ extra_tools_verify.stdout_lines }}"
+          - "[TOOLS REPORT] Sysstat Collector: OK"
+          - "=================================================================="
+
+  handlers:
+    - name: Restart sysstat
+      ansible.builtin.service:
+        name: sysstat
+        state: restarted

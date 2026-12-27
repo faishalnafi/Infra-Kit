@@ -1,0 +1,82 @@
+---
+- name: Stage 4 | Configure System Timezone (WIB / Asia/Jakarta)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_timezone: "{{ target_timezone | default('Asia/Jakarta') }}"
+
+  tasks:
+    - name: Ensure tzdata package is installed
+      ansible.builtin.package:
+        name: tzdata
+        state: present
+
+    - name: Verify target timezone exists in /usr/share/zoneinfo
+      ansible.builtin.stat:
+        path: "/usr/share/zoneinfo/{{ effective_timezone }}"
+      register: tz_zoneinfo_stat
+
+    - name: Assert target timezone file exists
+      ansible.builtin.assert:
+        that:
+          - tz_zoneinfo_stat.stat.exists
+        fail_msg: "GAGAL: File zona waktu /usr/share/zoneinfo/{{ effective_timezone }} tidak ditemukan."
+        success_msg: "Zona waktu {{ effective_timezone }} valid."
+
+    - name: systemd | Read current configured timezone
+      ansible.builtin.command: timedatectl show -p Timezone --value
+      when: ansible_service_mgr == "systemd"
+      register: current_tz_systemd
+      changed_when: false
+
+    - name: systemd | Set timezone to {{ effective_timezone }} via timedatectl
+      ansible.builtin.command: "timedatectl set-timezone {{ effective_timezone }}"
+      when:
+        - ansible_service_mgr == "systemd"
+        - (current_tz_systemd.stdout | trim) != effective_timezone
+      changed_when: true
+
+    - name: Non-systemd | Set /etc/localtime symlink to {{ effective_timezone }}
+      ansible.builtin.file:
+        src: "/usr/share/zoneinfo/{{ effective_timezone }}"
+        dest: /etc/localtime
+        state: link
+        force: true
+      when: ansible_service_mgr != "systemd"
+
+    - name: Debian & Alpine | Persist timezone name in /etc/timezone
+      ansible.builtin.copy:
+        content: "{{ effective_timezone }}\n"
+        dest: /etc/timezone
+        mode: "0644"
+      when: ansible_os_family in ["Debian", "Alpine"]
+
+    - name: Self-Test | Read current system date and timezone
+      ansible.builtin.command: date +"%Z %z"
+      register: test_timezone
+      changed_when: false
+
+    - name: Self-Test | Read /etc/localtime target path
+      ansible.builtin.stat:
+        path: /etc/localtime
+      register: localtime_stat
+
+    - name: Self-Test | Assert system timezone matches {{ effective_timezone }}
+      ansible.builtin.assert:
+        that:
+          - "(effective_timezone != 'Asia/Jakarta') or ('WIB' in test_timezone.stdout or '+0700' in test_timezone.stdout)"
+          - "(localtime_stat.stat.lnk_source | default('') | regex_search(effective_timezone ~ '$')) is not none"
+        fail_msg: "GAGAL: Timezone saat ini '{{ test_timezone.stdout }}' (/etc/localtime -> {{ localtime_stat.stat.lnk_source | default('unknown') }}), bukan {{ effective_timezone }}."
+        success_msg: "SUKSES: Timezone aktif adalah {{ test_timezone.stdout }} ({{ effective_timezone }})."
+
+    - name: Self-Test Summary | Display Timezone report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[TIMEZONE REPORT] Host     : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[TIMEZONE REPORT] Target   : {{ effective_timezone }}"
+          - "[TIMEZONE REPORT] Active   : {{ test_timezone.stdout }}"
+          - "[TIMEZONE REPORT] Symlink  : {{ localtime_stat.stat.lnk_source | default('/etc/localtime') }}"
+          - "=================================================================="

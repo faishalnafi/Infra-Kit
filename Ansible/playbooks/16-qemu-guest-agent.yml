@@ -1,18 +1,13 @@
 ---
-- name: Stage 12 | Install & Enable QEMU Guest Agent (KVM/QEMU VMs)
+- name: Stage 16 | Install & Enable QEMU Guest Agent (KVM/QEMU VMs)
   hosts: all
   become: true
   gather_facts: true
 
   vars:
-    # Set true (-e qemu_guest_agent_force_install=true) untuk tetap memasang
-    # di luar VM KVM/QEMU (mis. saat menyiapkan golden image / template).
     qemu_guest_agent_force_install: false
 
   tasks:
-    # ==================================================================
-    # 1. DETEKSI VIRTUALISASI KVM/QEMU & VIRTIO-SERIAL
-    # ==================================================================
     - name: Check whether QEMU guest agent virtio-serial channel exists
       ansible.builtin.stat:
         path: /dev/virtio-ports/org.qemu.guest_agent.0
@@ -23,9 +18,6 @@
         qga_is_kvm_guest: "{{ (ansible_virtualization_type | default('') | lower in ['kvm', 'qemu', 'bochs']) or (qga_virtio_port.stat.exists | bool) }}"
         qga_should_install: "{{ ((ansible_virtualization_type | default('') | lower in ['kvm', 'qemu', 'bochs']) or (qga_virtio_port.stat.exists | bool)) or (qemu_guest_agent_force_install | bool) }}"
 
-    # ==================================================================
-    # 2. INSTALASI QEMU-GUEST-AGENT (SEMUA FAMILY INDUK LINUX)
-    # ==================================================================
     - name: Debian Family | Install qemu-guest-agent via apt
       ansible.builtin.apt:
         name: qemu-guest-agent
@@ -60,8 +52,8 @@
       register: arch_qga_install
       changed_when: "'there is nothing to do' not in arch_qga_install.stdout"
 
-    - name: Alpine Family | Install qemu-guest-agent via apk
-      ansible.builtin.command: apk add --no-cache qemu-guest-agent
+    - name: Alpine Family | Install qemu-guest-agent and qemu-guest-agent-openrc via apk
+      ansible.builtin.command: apk add --no-cache qemu-guest-agent qemu-guest-agent-openrc
       when:
         - qga_should_install | bool
         - ansible_os_family == "Alpine"
@@ -74,14 +66,8 @@
         - qga_should_install | bool
         - ansible_os_family == "Gentoo"
       register: gentoo_qga_install
-      changed_when: true
+      changed_when: "'>>> Installing' in gentoo_qga_install.stdout"
 
-    # ==================================================================
-    # 3. AKTIVASI SERVICE QEMU-GUEST-AGENT
-    # ==================================================================
-    # Di Debian/Ubuntu, unit qemu-guest-agent.service sering bertipe "static"
-    # (diaktifkan otomatis oleh udev saat virtio-serial tersedia), sehingga
-    # systemctl enable dapat gagal jika dipaksa.
     - name: Check systemd enable state for qemu-guest-agent
       ansible.builtin.command: systemctl is-enabled qemu-guest-agent
       when:
@@ -99,7 +85,7 @@
         - qga_should_install | bool
         - (ansible_service_mgr != "systemd") or ((qga_systemd_enabled.stdout | default('') | trim) not in ['enabled', 'static', 'indirect'])
 
-    - name: Start qemu-guest-agent service (strict when virtio-serial channel exists)
+    - name: Start qemu-guest-agent service when virtio-serial channel exists
       ansible.builtin.service:
         name: qemu-guest-agent
         state: started
@@ -107,26 +93,14 @@
         - qga_should_install | bool
         - qga_virtio_port.stat.exists | bool
 
-    - name: Start qemu-guest-agent service (best-effort when virtio-serial channel is absent)
-      ansible.builtin.service:
-        name: qemu-guest-agent
-        state: started
-      when:
-        - qga_should_install | bool
-        - not (qga_virtio_port.stat.exists | bool)
-      ignore_errors: true
-
-    # ==================================================================
-    # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
-    # ==================================================================
-    - name: Test 1 | Verify qemu-ga binary and version
+    - name: Self-Test 1 | Verify qemu-ga binary and version
       ansible.builtin.shell: "command -v qemu-ga && qemu-ga --version | head -n 1"
       when: qga_should_install | bool
       register: qga_bin_check
       changed_when: false
       failed_when: false
 
-    - name: Test 2 | Check qemu-guest-agent service runtime status
+    - name: Self-Test 2 | Check qemu-guest-agent service runtime status
       ansible.builtin.shell: |
         if command -v systemctl >/dev/null 2>&1; then
           systemctl is-active qemu-guest-agent
@@ -140,7 +114,7 @@
       changed_when: false
       failed_when: false
 
-    - name: Test 3 | Assert qemu-ga binary exists and service is active (when virtio-serial present)
+    - name: Self-Test 3 | Assert qemu-ga binary exists and service is active (when virtio-serial present)
       ansible.builtin.assert:
         that:
           - "qga_bin_check.rc == 0"

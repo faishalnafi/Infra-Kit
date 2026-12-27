@@ -1,32 +1,20 @@
 ---
-- name: Stage 14 | Install & Configure Grafana OSS (with Prometheus Datasource)
+- name: Stage 19 | Install & Configure Grafana OSS (Monitoring Hosts)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
 
   vars:
-    # Default OSS ("grafana"). Di Debian/RedHat/SUSE dapat diganti "grafana-enterprise".
     grafana_edition: "grafana"
-
-    # Default aman: bind ke loopback (akses via SSH tunnel / reverse proxy).
-    # Override ke "0.0.0.0" jika ingin diakses langsung dari jaringan internal.
-    grafana_http_addr: "127.0.0.1"
-    grafana_http_port: 3000
+    effective_grafana_addr: "{{ grafana_http_addr | default('127.0.0.1') }}"
+    effective_grafana_port: "{{ grafana_http_port | default(3000) }}"
     grafana_domain: "{{ ansible_fqdn | default(inventory_hostname) }}"
-
     grafana_admin_user: "admin"
-    # Opsional: isi via extra-vars (-e grafana_admin_password=...) atau Vault.
-    # Jika kosong, Grafana memakai default "admin" (akan diminta ganti saat login pertama).
-    grafana_admin_password: ""
-
+    effective_grafana_password: "{{ grafana_admin_password | default('') }}"
     grafana_allow_sign_up: false
     grafana_disable_gravatar: true
-
     grafana_provision_prometheus: true
-    grafana_prometheus_url: "http://127.0.0.1:9090"
-
-    # Set true untuk otomatis membuka port di firewall aktif (ufw/firewalld/nftables).
-    grafana_open_firewall: false
+    effective_grafana_prom_url: "{{ grafana_prometheus_url | default('http://127.0.0.1:9090') }}"
 
   tasks:
     # ==================================================================
@@ -53,16 +41,26 @@
         mode: "0755"
       when: ansible_os_family == "Debian"
 
+    - name: Debian Family | Check whether /etc/apt/keyrings/grafana.gpg exists
+      ansible.builtin.stat:
+        path: /etc/apt/keyrings/grafana.gpg
+      when: ansible_os_family == "Debian"
+      register: grafana_gpg_stat
+
     - name: Debian Family | Download official Grafana APT GPG key
       ansible.builtin.get_url:
         url: "https://apt.grafana.com/gpg.key"
         dest: /tmp/grafana-apt.gpg.key
         mode: "0644"
-      when: ansible_os_family == "Debian"
+      when:
+        - ansible_os_family == "Debian"
+        - not (grafana_gpg_stat.stat.exists | default(false))
 
     - name: Debian Family | Dearmor Grafana GPG key into /etc/apt/keyrings/grafana.gpg
       ansible.builtin.command: gpg --dearmor --yes -o /etc/apt/keyrings/grafana.gpg /tmp/grafana-apt.gpg.key
-      when: ansible_os_family == "Debian"
+      when:
+        - ansible_os_family == "Debian"
+        - not (grafana_gpg_stat.stat.exists | default(false))
       changed_when: true
 
     - name: Debian Family | Set permissions on /etc/apt/keyrings/grafana.gpg
@@ -89,12 +87,13 @@
           # Managed by Ansible (Infra-Kit)
           deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stable main
       when: ansible_os_family == "Debian"
+      register: grafana_apt_repo
 
     - name: Debian Family | Install Grafana package via apt
       ansible.builtin.apt:
         name: "{{ grafana_edition }}"
         state: present
-        update_cache: true
+        update_cache: "{{ grafana_apt_repo.changed | default(false) }}"
       when: ansible_os_family == "Debian"
 
     - name: RedHat Family | Import official Grafana RPM GPG key
@@ -144,7 +143,7 @@
       when: ansible_os_family == "Suse"
 
     - name: SUSE Family | Import GPG key and install Grafana via zypper
-      ansible.builtin.shell: "rpm --import https://rpm.grafana.com/gpg.key && zypper --non-interactive --gpg-auto-import-keys refresh && zypper --non-interactive install -y {{ grafana_edition }}"
+      ansible.builtin.shell: "rpm --import https://rpm.grafana.com/gpg.key && zypper --non-interactive --gpg-auto-import-keys refresh >/dev/null && zypper --non-interactive install -y {{ grafana_edition }}"
       when: ansible_os_family == "Suse"
       register: suse_grafana_install
       changed_when: "'Nothing to do.' not in suse_grafana_install.stdout"
@@ -156,7 +155,7 @@
       changed_when: "'there is nothing to do' not in arch_grafana_install.stdout"
 
     - name: Alpine Family | Install Grafana via apk
-      ansible.builtin.shell: apk update && apk add --no-cache grafana
+      ansible.builtin.shell: "apk update >/dev/null && apk add --no-cache grafana"
       when: ansible_os_family == "Alpine"
       register: alpine_grafana_install
       changed_when: "'Installing' in alpine_grafana_install.stdout"
@@ -165,21 +164,29 @@
       ansible.builtin.command: emerge --noreplace www-apps/grafana-bin
       when: ansible_os_family == "Gentoo"
       register: gentoo_grafana_install
-      changed_when: true
+      changed_when: "'>>> Installing' in gentoo_grafana_install.stdout"
 
     # ==================================================================
-    # 2. DETEKSI PATH KONFIGURASI & HARDENING GRAFANA.INI
+    # 2. KONFIGURASI GRAFANA & HARDENING GRAFANA.INI
     # ==================================================================
-    - name: Check whether /etc/grafana/grafana.ini exists
+    - name: Check whether /etc/grafana/grafana.ini and existing SQLite DB exist
       ansible.builtin.stat:
-        path: /etc/grafana/grafana.ini
-      register: grafana_etc_ini_stat
+        path: "{{ item }}"
+      loop:
+        - /etc/grafana/grafana.ini
+        - /var/lib/grafana/grafana.db
+      register: grafana_path_stats
 
     - name: Determine Grafana service name, config path, and health check host
       ansible.builtin.set_fact:
-        grafana_service_name: "{{ 'grafana' if ansible_os_family == 'Alpine' else 'grafana-server' }}"
-        grafana_config_path: "{{ '/etc/grafana.ini' if (ansible_os_family == 'Alpine' and not grafana_etc_ini_stat.stat.exists) else '/etc/grafana/grafana.ini' }}"
-        grafana_check_host: "{{ '127.0.0.1' if grafana_http_addr in ['0.0.0.0', '::', ''] else grafana_http_addr }}"
+        grafana_etc_ini_exists: "{{ grafana_path_stats.results[0].stat.exists | default(false) }}"
+        grafana_db_preexisted: "{{ grafana_path_stats.results[1].stat.exists | default(false) }}"
+        grafana_service_name: "{{ 'grafana' if (ansible_service_mgr != 'systemd') else 'grafana-server' }}"
+        grafana_check_host: "{{ '127.0.0.1' if effective_grafana_addr in ['0.0.0.0', '::', ''] else effective_grafana_addr }}"
+
+    - name: Set Grafana configuration file path
+      ansible.builtin.set_fact:
+        grafana_config_path: "{{ '/etc/grafana.ini' if (ansible_os_family == 'Alpine' and not grafana_etc_ini_exists) else '/etc/grafana/grafana.ini' }}"
 
     - name: Ensure Grafana configuration and provisioning directories exist
       ansible.builtin.file:
@@ -223,14 +230,14 @@
 
           [server]
           protocol = http
-          http_addr = {{ grafana_http_addr }}
-          http_port = {{ grafana_http_port }}
+          http_addr = {{ effective_grafana_addr }}
+          http_port = {{ effective_grafana_port }}
           domain = {{ grafana_domain }}
 
           [security]
           admin_user = {{ grafana_admin_user }}
-          {% if (grafana_admin_password | length) > 0 %}
-          admin_password = {{ grafana_admin_password }}
+          {% if (effective_grafana_password | length) > 0 %}
+          admin_password = {{ effective_grafana_password }}
           {% endif %}
           disable_gravatar = {{ grafana_disable_gravatar | lower }}
 
@@ -240,7 +247,7 @@
           [analytics]
           reporting_enabled = false
           check_for_updates = false
-      no_log: "{{ (grafana_admin_password | length) > 0 }}"
+      no_log: "{{ (effective_grafana_password | length) > 0 }}"
       notify: Restart grafana
 
     # ==================================================================
@@ -261,7 +268,7 @@
               uid: prometheus
               type: prometheus
               access: proxy
-              url: {{ grafana_prometheus_url }}
+              url: {{ effective_grafana_prom_url }}
               isDefault: true
               editable: false
               jsonData:
@@ -271,7 +278,7 @@
       notify: Restart grafana
 
     # ==================================================================
-    # 4. AKTIVASI SERVICE & OPSIONAL FIREWALL
+    # 4. AKTIVASI SERVICE & SINKRONISASI ADMIN PASSWORD BILA DB SUDAH ADA
     # ==================================================================
     - name: Enable and start Grafana service
       ansible.builtin.service:
@@ -282,44 +289,25 @@
     - name: Flush handlers to apply Grafana configuration
       ansible.builtin.meta: flush_handlers
 
-    - name: UFW | Allow Grafana port if UFW is active
+    - name: Reset Grafana admin password when DB pre-existed and password is specified
       ansible.builtin.shell: |
-        if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-          ufw allow {{ grafana_http_port }}/tcp
+        if command -v grafana >/dev/null 2>&1; then
+          grafana cli --config "{{ grafana_config_path }}" --homepath /usr/share/grafana admin reset-admin-password "{{ effective_grafana_password }}"
+        elif command -v grafana-cli >/dev/null 2>&1; then
+          grafana-cli --config "{{ grafana_config_path }}" --homepath /usr/share/grafana admin reset-admin-password "{{ effective_grafana_password }}"
         fi
       when:
-        - grafana_open_firewall | bool
-        - ansible_os_family in ["Debian", "Archlinux"]
-      changed_when: false
-
-    - name: firewalld | Allow Grafana port if firewalld is active
-      ansible.builtin.shell: |
-        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
-          firewall-cmd --permanent --add-port={{ grafana_http_port }}/tcp
-          firewall-cmd --reload
-        fi
-      when:
-        - grafana_open_firewall | bool
-        - ansible_os_family in ["RedHat", "Suse"]
-      changed_when: false
-
-    - name: nftables | Allow Grafana port in infra_kit_filter table
-      ansible.builtin.shell: |
-        if command -v nft >/dev/null 2>&1 && nft list table inet infra_kit_filter >/dev/null 2>&1; then
-          nft list table inet infra_kit_filter | grep -q "tcp dport {{ grafana_http_port }} accept" || \
-            nft add rule inet infra_kit_filter input tcp dport {{ grafana_http_port }} accept
-        fi
-      when:
-        - grafana_open_firewall | bool
-        - ansible_os_family in ["Alpine", "Gentoo"]
-      changed_when: false
+        - grafana_db_preexisted | bool
+        - (effective_grafana_password | length) > 0
+      no_log: true
+      changed_when: true
 
     # ==================================================================
     # 5. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
     # ==================================================================
-    - name: Test 1 | Check Grafana health endpoint (/api/health)
+    - name: Self-Test 1 | Check Grafana health endpoint (/api/health)
       ansible.builtin.uri:
-        url: "http://{{ grafana_check_host }}:{{ grafana_http_port }}/api/health"
+        url: "http://{{ grafana_check_host }}:{{ effective_grafana_port }}/api/health"
         return_content: true
         status_code: 200
       register: grafana_health
@@ -327,32 +315,47 @@
       delay: 2
       until: grafana_health.status == 200
 
-    - name: Test 2 | Verify provisioned Prometheus datasource file exists
+    - name: Self-Test 2 | Verify provisioned Prometheus datasource file exists
       ansible.builtin.stat:
         path: /etc/grafana/provisioning/datasources/infra-kit-prometheus.yml
       when: grafana_provision_prometheus | bool
       register: grafana_ds_stat
 
-    - name: Test 3 | Assert Grafana API health and database status are OK
+    - name: Self-Test 3 | Verify provisioned datasource via Grafana API when admin password is set
+      ansible.builtin.uri:
+        url: "http://{{ grafana_check_host }}:{{ effective_grafana_port }}/api/datasources/uid/prometheus"
+        user: "{{ grafana_admin_user }}"
+        password: "{{ effective_grafana_password }}"
+        force_basic_auth: true
+        status_code: 200
+      when:
+        - grafana_provision_prometheus | bool
+        - (effective_grafana_password | length) > 0
+      no_log: true
+      register: grafana_ds_api
+
+    - name: Self-Test 4 | Assert Grafana API health, database, and datasource provisioning
       ansible.builtin.assert:
         that:
           - "grafana_health.status == 200"
           - "(grafana_health.json.database | default('')) == 'ok'"
           - "(not (grafana_provision_prometheus | bool)) or (grafana_ds_stat.stat.exists | bool)"
-        fail_msg: "GAGAL: Grafana tidak sehat atau konfigurasi datasource Prometheus belum tersedia."
-        success_msg: "SUKSES: Grafana aktif, database OK, dan datasource Prometheus siap digunakan."
+          - "(not (grafana_provision_prometheus | bool)) or ((effective_grafana_password | length) == 0) or (grafana_ds_api.status == 200)"
+        fail_msg: "GAGAL: Grafana tidak sehat atau datasource Prometheus belum termuat."
+        success_msg: "SUKSES: Grafana OSS aktif, database OK, dan datasource Prometheus terverifikasi."
 
     - name: Self-Test Summary | Display Grafana report in terminal
       ansible.builtin.debug:
         msg:
           - "=================================================================="
           - "[GRAFANA REPORT] Host                  : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[GRAFANA REPORT] Service               : {{ grafana_service_name }}"
           - "[GRAFANA REPORT] Version               : {{ grafana_health.json.version | default('unknown') }}"
           - "[GRAFANA REPORT] Database Status       : {{ grafana_health.json.database | default('unknown') }}"
-          - "[GRAFANA REPORT] Listen URL            : http://{{ grafana_http_addr }}:{{ grafana_http_port }}"
+          - "[GRAFANA REPORT] Listen URL            : http://{{ effective_grafana_addr }}:{{ effective_grafana_port }}"
           - "[GRAFANA REPORT] Config File           : {{ grafana_config_path }}"
-          - "[GRAFANA REPORT] Prometheus Datasource : {{ grafana_prometheus_url if (grafana_provision_prometheus | bool) else 'NONAKTIF' }}"
-          - "[GRAFANA REPORT] Firewall Port         : {{ ((grafana_http_port | string) ~ '/tcp DIBUKA') if (grafana_open_firewall | bool) else 'TIDAK DIUBAH (default bind aman)' }}"
+          - "[GRAFANA REPORT] Prometheus Datasource : {{ effective_grafana_prom_url if (grafana_provision_prometheus | bool) else 'NONAKTIF' }}"
+          - "[GRAFANA REPORT] Firewall              : Dikelola terpusat di playbooks/22-firewall.yml"
           - "=================================================================="
 
   handlers:

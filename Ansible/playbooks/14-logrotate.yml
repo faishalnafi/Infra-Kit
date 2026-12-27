@@ -1,0 +1,118 @@
+---
+- name: Stage 14 | Install & Configure Logrotate (All 6 OS Families)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Debian & RedHat Families | Install logrotate
+      ansible.builtin.package:
+        name: logrotate
+        state: present
+      when: ansible_os_family in ["Debian", "RedHat"]
+
+    - name: SUSE Family | Install logrotate via zypper
+      ansible.builtin.command: zypper --non-interactive install -y logrotate
+      when: ansible_os_family == "Suse"
+      register: suse_logrotate_install
+      changed_when: "'Nothing to do.' not in suse_logrotate_install.stdout"
+
+    - name: Archlinux Family | Install logrotate via pacman
+      ansible.builtin.command: pacman -Sy --noconfirm --needed logrotate
+      when: ansible_os_family == "Archlinux"
+      register: arch_logrotate_install
+      changed_when: "'there is nothing to do' not in arch_logrotate_install.stdout"
+
+    - name: Alpine Family | Install logrotate via apk
+      ansible.builtin.command: apk add --no-cache logrotate
+      when: ansible_os_family == "Alpine"
+      register: alpine_logrotate_install
+      changed_when: "'Installing' in alpine_logrotate_install.stdout"
+
+    - name: Gentoo Family | Install logrotate via emerge
+      ansible.builtin.command: emerge --noreplace app-admin/logrotate
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_logrotate_install
+      changed_when: "'>>> Installing' in gentoo_logrotate_install.stdout"
+
+    - name: Verify /etc/logrotate.conf exists
+      ansible.builtin.stat:
+        path: /etc/logrotate.conf
+      register: logrotate_conf_stat
+
+    - name: Assert /etc/logrotate.conf exists after installation
+      ansible.builtin.assert:
+        that:
+          - logrotate_conf_stat.stat.exists
+        fail_msg: "GAGAL: File /etc/logrotate.conf tidak ditemukan setelah instalasi logrotate."
+
+    - name: Enable compression in /etc/logrotate.conf
+      ansible.builtin.lineinfile:
+        path: /etc/logrotate.conf
+        regexp: '^#?\s*compress$'
+        line: 'compress'
+
+    - name: systemd | Check whether logrotate.timer unit exists
+      ansible.builtin.shell: systemctl list-unit-files logrotate.timer --no-legend | grep -q logrotate.timer
+      when: ansible_service_mgr == "systemd"
+      register: logrotate_timer_exists
+      failed_when: false
+      changed_when: false
+
+    - name: systemd | Enable and start logrotate.timer when present
+      ansible.builtin.systemd:
+        name: logrotate.timer
+        enabled: true
+        state: started
+      when:
+        - ansible_service_mgr == "systemd"
+        - logrotate_timer_exists.rc == 0
+
+    - name: Non-timer systemd | Ensure cron service is active if /etc/cron.daily/logrotate is used
+      ansible.builtin.shell: |
+        for svc in cron crond cronie; do
+          if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1 && systemctl list-unit-files "${svc}.service" | grep -q "${svc}.service"; then
+            systemctl enable --now "$svc" && echo "cron:$svc" && exit 0
+          fi
+        done
+        exit 1
+      when:
+        - ansible_service_mgr == "systemd"
+        - logrotate_timer_exists.rc != 0
+      register: systemd_cron_fallback
+      changed_when: "'cron:' in systemd_cron_fallback.stdout"
+
+    - name: Alpine Family | Ensure crond is enabled and started for daily logrotate
+      ansible.builtin.service:
+        name: crond
+        enabled: true
+        state: started
+      when: ansible_os_family == "Alpine"
+
+    - name: Self-Test 1 | Check logrotate binary version
+      ansible.builtin.command: logrotate --version
+      register: logrotate_ver
+      changed_when: false
+
+    - name: Self-Test 2 | Dry-run validate /etc/logrotate.conf syntax
+      ansible.builtin.command: logrotate -d /etc/logrotate.conf
+      register: logrotate_dryrun
+      changed_when: false
+
+    - name: Self-Test 3 | Assert logrotate binary and config syntax are valid
+      ansible.builtin.assert:
+        that:
+          - "logrotate_ver.rc == 0"
+          - "logrotate_dryrun.rc == 0"
+        fail_msg: "GAGAL: logrotate gagal validasi konfigurasi!"
+        success_msg: "SUKSES: logrotate terpasang, kompresi aktif, dan jadwal rotasi terkonfigurasi."
+
+    - name: Self-Test Summary | Display Logrotate report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[LOGROTATE REPORT] Host       : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[LOGROTATE REPORT] Version    : {{ logrotate_ver.stdout_lines[0] | default(logrotate_ver.stderr_lines[0] | default('OK')) }}"
+          - "[LOGROTATE REPORT] Compress   : enabled in /etc/logrotate.conf"
+          - "[LOGROTATE REPORT] Scheduler  : {{ 'logrotate.timer' if (ansible_service_mgr == 'systemd' and logrotate_timer_exists.rc == 0) else ('cron fallback' if ansible_service_mgr == 'systemd' else 'OpenRC crond') }}"
+          - "=================================================================="

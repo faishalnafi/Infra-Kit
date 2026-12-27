@@ -1,0 +1,270 @@
+---
+- name: Stage 25 | SSH Hardening (CIS) & Safe 3-Phase Port Migration (22 -> 20022)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_ssh_port: "{{ ssh_target_port | default(20022) | int }}"
+    effective_max_auth_tries: "{{ ssh_max_auth_tries | default(3) }}"
+    effective_login_grace_time: "{{ ssh_login_grace_time | default(30) }}"
+    effective_client_alive_interval: "{{ ssh_client_alive_interval | default(300) }}"
+    effective_client_alive_count_max: "{{ ssh_client_alive_count_max | default(2) }}"
+    effective_allow_tcp_forwarding: "{{ ssh_allow_tcp_forwarding | default('yes') }}"
+    effective_password_auth: "{{ ssh_password_authentication | default('yes') }}"
+    effective_primary_user: "{{ primary_user | default('nafi') }}"
+    effective_allowed_users: "{{ allowed_login_users | default(['nafi', 'siadmin', 'hiadmin', 'diadmin', 'niadmin', 'meadmin']) }}"
+
+  tasks:
+    # ==================================================================
+    # 1. PREFLIGHT CHECKS (ANTI-LOCKOUT & ZERO DUPLIKASI)
+    # ==================================================================
+    - name: Ensure /run/sshd runtime directory exists (required by sshd -t on socket-activated systems)
+      ansible.builtin.file:
+        path: /run/sshd
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Inspect /etc/passwd for whitelisted login users
+      ansible.builtin.getent:
+        database: passwd
+
+    - name: Compute existing allowed SSH users
+      ansible.builtin.set_fact:
+        existing_allowed_users: "{{ getent_passwd.keys() | select('in', effective_allowed_users) | list }}"
+        ssh_service_name: "{{ 'ssh' if ansible_os_family == 'Debian' else 'sshd' }}"
+
+    - name: Assert at least primary admin user exists before applying AllowUsers
+      ansible.builtin.assert:
+        that:
+          - "effective_primary_user in existing_allowed_users"
+          - "(existing_allowed_users | length) > 0"
+        fail_msg: "GAGAL (Anti-Lockout): User '{{ effective_primary_user }}' belum ada. Jalankan playbooks/07-create-sudo-user.yml terlebih dahulu!"
+
+    - name: RedHat Family | Preflight check SELinux SSH port label when Enforcing
+      ansible.builtin.shell: |
+        if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" = "Enforcing" ] && command -v semanage >/dev/null 2>&1; then
+          semanage port -l | grep -qE "ssh_port_t.*\b{{ effective_ssh_port }}\b"
+        fi
+      when: ansible_os_family == "RedHat"
+      register: selinux_preflight
+      failed_when: false
+      changed_when: false
+
+    - name: RedHat Family | Assert SELinux allows SSH port {{ effective_ssh_port }}
+      ansible.builtin.assert:
+        that:
+          - "selinux_preflight.rc == 0"
+        fail_msg: "GAGAL (Anti-Lockout): SELinux Enforcing dan port {{ effective_ssh_port }} belum berlabel ssh_port_t. Jalankan playbooks/21-mac-security.yml terlebih dahulu!"
+      when: ansible_os_family == "RedHat"
+
+    - name: Preflight check whether an active firewall already permits SSH port {{ effective_ssh_port }}
+      ansible.builtin.shell: |
+        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+          firewall-cmd --list-ports | grep -qE "(^|\s){{ effective_ssh_port }}/tcp(\s|$)" || \
+          ([ "{{ effective_ssh_port }}" = "22" ] && firewall-cmd --list-services | grep -qw ssh)
+        elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+          ufw status | grep -qE "^{{ effective_ssh_port }}/tcp\b.*ALLOW" || \
+          ([ "{{ effective_ssh_port }}" = "22" ] && ufw status | grep -qE "^(OpenSSH|ssh)\b.*ALLOW")
+        elif command -v nft >/dev/null 2>&1 && nft list table inet infra_kit_filter >/dev/null 2>&1; then
+          nft list table inet infra_kit_filter | grep -qE "[^0-9]{{ effective_ssh_port }}[^0-9]"
+        fi
+      register: firewall_preflight
+      failed_when: false
+      changed_when: false
+
+    - name: Assert active host firewall permits SSH port {{ effective_ssh_port }} before migration
+      ansible.builtin.assert:
+        that:
+          - "firewall_preflight.rc == 0"
+        fail_msg: "GAGAL (Anti-Lockout): Firewall host aktif tetapi port {{ effective_ssh_port }}/tcp belum diizinkan. Jalankan playbooks/22-firewall.yml terlebih dahulu!"
+
+    # ==================================================================
+    # 2. DISABLE SYSTEMD SSH.SOCKET (FIX UBUNTU 24.04+ SOCKET ACTIVATION)
+    # ==================================================================
+    - name: systemd | Check if ssh.socket is active or enabled
+      ansible.builtin.shell: |
+        systemctl list-unit-files ssh.socket --no-legend 2>/dev/null | grep -q ssh.socket && \
+        (systemctl is-active --quiet ssh.socket || systemctl is-enabled --quiet ssh.socket 2>/dev/null)
+      when: ansible_service_mgr == "systemd"
+      register: ssh_socket_active
+      failed_when: false
+      changed_when: false
+
+    - name: systemd | Switch from ssh.socket to traditional ssh.service so sshd_config Port is authoritative
+      ansible.builtin.shell: |
+        systemctl disable --now ssh.socket
+        systemctl enable --now {{ ssh_service_name }}
+      when:
+        - ansible_service_mgr == "systemd"
+        - ssh_socket_active.rc == 0
+      changed_when: true
+
+    # ==================================================================
+    # 3. PHASE 1: BUKA PORT {{ effective_ssh_port }} (KEEP 22 JIKA BELUM MIGRASI)
+    # ==================================================================
+    - name: Phase 1 | Determine if migration from legacy port is needed
+      ansible.builtin.set_fact:
+        needs_port_migration: "{{ (ansible_port | default(22) | int) != effective_ssh_port }}"
+
+    - name: Phase 1 | Enable SSH port {{ effective_ssh_port }} alongside port 22 during migration
+      ansible.builtin.blockinfile:
+        path: /etc/ssh/sshd_config
+        marker: "# {mark} ANSIBLE MANAGED BLOCK - INFRA-KIT HARDENING"
+        insertbefore: BOF
+        validate: "sshd -t -f %s"
+        block: |
+          Port 22
+          Port {{ effective_ssh_port }}
+          PubkeyAuthentication yes
+          PasswordAuthentication {{ effective_password_auth }}
+          KbdInteractiveAuthentication {{ effective_password_auth }}
+          PermitEmptyPasswords no
+      when: needs_port_migration | bool
+      register: ssh_phase1_block
+
+    - name: Phase 1 | Restart SSH service to listen on port {{ effective_ssh_port }}
+      ansible.builtin.service:
+        name: "{{ ssh_service_name }}"
+        state: restarted
+      when:
+        - needs_port_migration | bool
+        - ssh_phase1_block.changed | default(false)
+
+    - name: Phase 1 | Test TCP reachability of SSH port {{ effective_ssh_port }} from control node
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host | default(inventory_hostname) }}"
+        port: "{{ effective_ssh_port }}"
+        state: started
+        timeout: 15
+      delegate_to: localhost
+      become: false
+      when: needs_port_migration | bool
+
+    # ==================================================================
+    # 4. PHASE 2: PINDAH KONEKSI ANSIBLE KE {{ effective_ssh_port }} & TES PING NYATA
+    # ==================================================================
+    - name: Phase 2 | Switch Ansible connection port to {{ effective_ssh_port }}
+      ansible.builtin.set_fact:
+        ansible_port: "{{ effective_ssh_port }}"
+      when: needs_port_migration | bool
+
+    - name: Phase 2 | Verify live Ansible SSH connectivity over port {{ effective_ssh_port }}
+      ansible.builtin.ping:
+      when: needs_port_migration | bool
+
+    # ==================================================================
+    # 5. PHASE 3: HAPUS PORT 22, TERAPKAN HARDENING PENUH, VALIDASI & RESTART
+    # ==================================================================
+    - name: Phase 3 | Remove all Port 22 lines from /etc/ssh/sshd_config
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?\s*Port\s+22\b'
+        state: absent
+      register: ssh_remove_port22_main
+
+    - name: Phase 3 | Check if /etc/ssh/sshd_config.d/*.conf contains Port 22
+      ansible.builtin.shell: |
+        if [ -d /etc/ssh/sshd_config.d ]; then
+          grep -lE '^\s*#?\s*Port\s+22\b' /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true
+        fi
+      register: sshd_d_port22_files
+      changed_when: false
+
+    - name: Phase 3 | Remove Port 22 lines from /etc/ssh/sshd_config.d/*.conf
+      ansible.builtin.shell: |
+        for f in {{ sshd_d_port22_files.stdout_lines | join(' ') }}; do
+          sed -i -E '/^\s*#?\s*Port\s+22\b/d' "$f"
+        done
+      when: (sshd_d_port22_files.stdout_lines | default([]) | length) > 0
+      register: ssh_remove_port22_d
+      changed_when: true
+
+    - name: Phase 3 | Apply final CIS SSH hardening block with ONLY port {{ effective_ssh_port }}
+      ansible.builtin.blockinfile:
+        path: /etc/ssh/sshd_config
+        marker: "# {mark} ANSIBLE MANAGED BLOCK - INFRA-KIT HARDENING"
+        insertbefore: BOF
+        validate: "sshd -t -f %s"
+        block: |
+          Port {{ effective_ssh_port }}
+          PermitRootLogin no
+          PubkeyAuthentication yes
+          PasswordAuthentication {{ effective_password_auth }}
+          KbdInteractiveAuthentication {{ effective_password_auth }}
+          PermitEmptyPasswords no
+          MaxAuthTries {{ effective_max_auth_tries }}
+          LoginGraceTime {{ effective_login_grace_time }}
+          ClientAliveInterval {{ effective_client_alive_interval }}
+          ClientAliveCountMax {{ effective_client_alive_count_max }}
+          X11Forwarding no
+          AllowTcpForwarding {{ effective_allow_tcp_forwarding }}
+          AllowAgentForwarding no
+          MaxSessions 10
+          AllowUsers {{ existing_allowed_users | join(' ') }}
+      register: ssh_phase3_block
+
+    - name: Phase 3 | Validate effective on-disk SSH configuration via sshd -T before final restart
+      ansible.builtin.shell: "sshd -T | grep -E '^(port|permitrootlogin|pubkeyauthentication|passwordauthentication|maxauthtries|logingracetime|clientaliveinterval|clientalivecountmax|x11forwarding|allowtcpforwarding|allowusers) '"
+      register: test_sshd_effective
+      changed_when: false
+
+    - name: Phase 3 | Assert final SSH hardening rules and port {{ effective_ssh_port }} are configured
+      ansible.builtin.assert:
+        that:
+          - "'port ' ~ (effective_ssh_port | string) in test_sshd_effective.stdout_lines"
+          - "'port 22' not in test_sshd_effective.stdout_lines"
+          - "'permitrootlogin no' in test_sshd_effective.stdout_lines"
+          - "'pubkeyauthentication yes' in test_sshd_effective.stdout_lines"
+          - "'passwordauthentication ' ~ (effective_password_auth | lower) in test_sshd_effective.stdout_lines"
+          - "'maxauthtries ' ~ (effective_max_auth_tries | string) in test_sshd_effective.stdout_lines"
+          - "'x11forwarding no' in test_sshd_effective.stdout_lines"
+          - "'allowtcpforwarding ' ~ (effective_allow_tcp_forwarding | lower) in test_sshd_effective.stdout_lines"
+          - "effective_primary_user in test_sshd_effective.stdout"
+        fail_msg: "GAGAL: Konfigurasi SSH belum sesuai: {{ test_sshd_effective.stdout }}"
+        success_msg: "SUKSES: Konfigurasi CIS SSH & port {{ effective_ssh_port }} tervalidasi."
+
+    - name: Phase 3 | Restart SSH service only if configuration changed
+      ansible.builtin.service:
+        name: "{{ ssh_service_name }}"
+        enabled: true
+        state: restarted
+      when: >-
+        (ssh_phase3_block.changed | default(false)) or
+        (ssh_remove_port22_main.changed | default(false)) or
+        (ssh_remove_port22_d.changed | default(false))
+
+    # ==================================================================
+    # 6. SELF-TEST AKHIR DARI CONTROL NODE (TIDAK MEMBUTUHKAN KONEKSI BARU)
+    # ==================================================================
+    - name: Self-Test 1 | Confirm SSH port {{ effective_ssh_port }} is accepting connections
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host | default(inventory_hostname) }}"
+        port: "{{ effective_ssh_port }}"
+        state: started
+        timeout: 15
+      delegate_to: localhost
+      become: false
+
+    - name: Self-Test 2 | Confirm legacy SSH port 22 is closed and unreachable
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host | default(inventory_hostname) }}"
+        port: 22
+        state: stopped
+        timeout: 10
+      delegate_to: localhost
+      become: false
+
+    - name: Self-Test Summary | Display SSH Hardening report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[SSH HARDENING REPORT] Host            : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[SSH HARDENING REPORT] Allowed Users   : {{ existing_allowed_users | join(', ') }}"
+          - "[SSH HARDENING REPORT] Port {{ effective_ssh_port }}      : AKTIF & DAPAT DIAKSES"
+          - "[SSH HARDENING REPORT] Port 22         : DIHAPUS & TIDAK DAPAT DIAKSES"
+          - "[SSH HARDENING REPORT] SSH Effective   :"
+          - "{{ test_sshd_effective.stdout_lines }}"
+          - "=================================================================="

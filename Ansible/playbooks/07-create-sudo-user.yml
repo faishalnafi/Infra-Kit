@@ -1,0 +1,92 @@
+---
+- name: Stage 7 | Create Primary Admin User & Configure Sudo Privileges
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_primary_user: "{{ primary_user | default('nafi') }}"
+    effective_primary_password: "{{ primary_user_password | default('') }}"
+    effective_primary_pubkey: "{{ primary_user_ssh_pubkey | default('') }}"
+
+  tasks:
+    - name: Validate primary_user_password is provided (via -e or ansible-vault)
+      ansible.builtin.assert:
+        that:
+          - effective_primary_password is defined
+          - (effective_primary_password | string | length) > 0
+        fail_msg: "GAGAL: Set primary_user_password via ansible-vault atau -e 'primary_user_password=...' sebelum menjalankan playbook."
+
+    - name: Ensure sudo package is installed
+      ansible.builtin.package:
+        name: sudo
+        state: present
+
+    - name: Check whether /bin/bash exists on target host
+      ansible.builtin.stat:
+        path: /bin/bash
+      register: bash_bin_stat
+
+    - name: Determine sudo group name and available login shell
+      ansible.builtin.set_fact:
+        sudo_group_name: "{{ 'sudo' if ansible_os_family == 'Debian' else 'wheel' }}"
+        primary_user_shell: "{{ '/bin/bash' if (bash_bin_stat.stat.exists | default(false)) else '/bin/sh' }}"
+
+    - name: Ensure {{ sudo_group_name }} group exists
+      ansible.builtin.group:
+        name: "{{ sudo_group_name }}"
+        state: present
+
+    - name: Ensure wheel group has sudo privileges in /etc/sudoers (non-Debian)
+      ansible.builtin.lineinfile:
+        path: /etc/sudoers
+        regexp: '^#?\s*%wheel\s+ALL=\(ALL(:ALL)?\)\s+ALL'
+        line: '%wheel ALL=(ALL:ALL) ALL'
+        validate: 'visudo -cf %s'
+      when: sudo_group_name == "wheel"
+
+    - name: Create admin user '{{ effective_primary_user }}' with password and '{{ sudo_group_name }}' group
+      ansible.builtin.user:
+        name: "{{ effective_primary_user }}"
+        password: "{{ effective_primary_password | password_hash('sha512', ((effective_primary_password ~ ':' ~ effective_primary_user ~ ':' ~ (ansible_machine_id | default(inventory_hostname))) | hash('sha256'))[:16]) }}"
+        groups: "{{ sudo_group_name }}"
+        append: true
+        shell: "{{ primary_user_shell }}"
+        create_home: true
+        state: present
+      no_log: true
+
+    - name: Deploy SSH public key for '{{ effective_primary_user }}' if provided
+      ansible.builtin.authorized_key:
+        user: "{{ effective_primary_user }}"
+        key: "{{ effective_primary_pubkey }}"
+        state: present
+      when: (effective_primary_pubkey | length) > 0
+
+    - name: Self-Test 1 | Verify user '{{ effective_primary_user }}' exists and belongs to '{{ sudo_group_name }}'
+      ansible.builtin.command: "id {{ effective_primary_user }}"
+      register: test_user_id
+      changed_when: false
+
+    - name: Self-Test 2 | Verify sudo privileges for '{{ effective_primary_user }}'
+      ansible.builtin.command: "sudo -l -U {{ effective_primary_user }}"
+      register: test_user_sudo
+      changed_when: false
+
+    - name: Self-Test 3 | Assert user membership and sudo privilege are active
+      ansible.builtin.assert:
+        that:
+          - "sudo_group_name in test_user_id.stdout"
+          - "test_user_sudo.rc == 0"
+        fail_msg: "GAGAL: User '{{ effective_primary_user }}' belum memiliki hak sudo penuh ({{ test_user_id.stdout }})."
+        success_msg: "SUKSES: User '{{ effective_primary_user }}' aktif dengan hak sudo ({{ sudo_group_name }})."
+
+    - name: Self-Test Summary | Display Admin User & Sudo report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[USER SUDO REPORT] Host       : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[USER SUDO REPORT] User ID    : {{ test_user_id.stdout }}"
+          - "[USER SUDO REPORT] Shell      : {{ primary_user_shell }}"
+          - "[USER SUDO REPORT] SSH Pubkey : {{ 'TERPASANG' if (effective_primary_pubkey | length > 0) else 'TIDAK DISET (login via password)' }}"
+          - "=================================================================="

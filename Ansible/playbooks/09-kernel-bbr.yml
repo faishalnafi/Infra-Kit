@@ -1,0 +1,117 @@
+---
+- name: Stage 9 | Enable Kernel TCP BBR Congestion Control
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    sysctl_enable_bbr: true
+
+  tasks:
+    - name: Detect container guest context
+      ansible.builtin.set_fact:
+        is_container_guest: >-
+          {{
+            (ansible_virtualization_role | default('') == 'guest') and
+            (ansible_virtualization_type | default('') in ['docker', 'lxc', 'podman', 'openvz', 'container'])
+          }}
+
+    - name: Ensure /etc/modules-load.d and /etc/sysctl.d directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/modules-load.d
+        - /etc/sysctl.d
+      when:
+        - sysctl_enable_bbr | bool
+        - not (is_container_guest | bool)
+
+    - name: Check currently available TCP congestion control algorithms
+      ansible.builtin.command: sysctl -n net.ipv4.tcp_available_congestion_control
+      register: initial_cc
+      changed_when: false
+      failed_when: false
+
+    - name: Load tcp_bbr kernel module if not yet loaded
+      ansible.builtin.command: modprobe tcp_bbr
+      when:
+        - sysctl_enable_bbr | bool
+        - not (is_container_guest | bool)
+        - "'bbr' not in (initial_cc.stdout | default(''))"
+      register: modprobe_bbr
+      failed_when: false
+      changed_when: modprobe_bbr.rc == 0
+
+    - name: Re-check available TCP congestion control algorithms
+      ansible.builtin.command: sysctl -n net.ipv4.tcp_available_congestion_control
+      register: available_cc
+      changed_when: false
+      failed_when: false
+
+    - name: Determine whether TCP BBR is supported by running kernel
+      ansible.builtin.set_fact:
+        bbr_supported: "{{ (sysctl_enable_bbr | bool) and (not (is_container_guest | bool)) and ('bbr' in (available_cc.stdout | default(''))) }}"
+
+    - name: Persist tcp_bbr module loading at boot
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/infra-kit-bbr.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          tcp_bbr
+      when: bbr_supported | bool
+
+    - name: Deploy /etc/sysctl.d/97-infra-kit-bbr.conf
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/97-infra-kit-bbr.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          net.core.default_qdisc = fq
+          net.ipv4.tcp_congestion_control = bbr
+      when: bbr_supported | bool
+      notify: Reload BBR sysctl
+
+    - name: OpenRC | Ensure sysctl boot service is enabled for persistence
+      ansible.builtin.service:
+        name: sysctl
+        enabled: true
+      when:
+        - bbr_supported | bool
+        - ansible_service_mgr != "systemd"
+      failed_when: false
+
+    - name: Flush handlers to apply BBR sysctl configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Self-Test | Verify active TCP congestion control and qdisc
+      ansible.builtin.command: sysctl net.core.default_qdisc net.ipv4.tcp_congestion_control
+      register: bbr_verify
+      changed_when: false
+      failed_when: false
+
+    - name: Self-Test | Assert TCP BBR is active when supported by kernel
+      ansible.builtin.assert:
+        that:
+          - "'net.core.default_qdisc = fq' in bbr_verify.stdout"
+          - "'net.ipv4.tcp_congestion_control = bbr' in bbr_verify.stdout"
+        fail_msg: "GAGAL: TCP BBR belum aktif! Output: {{ bbr_verify.stdout }}"
+        success_msg: "SUKSES: TCP BBR dan fq qdisc aktif."
+      when: bbr_supported | bool
+
+    - name: Self-Test Summary | Display TCP BBR report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[TCP BBR REPORT] Host     : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[TCP BBR REPORT] Kernel   : {{ ansible_kernel }}"
+          - "[TCP BBR REPORT] Status   : {{ 'AKTIF (bbr + fq)' if (bbr_supported | bool) else ('DILEWATI (Container Guest)' if (is_container_guest | bool) else 'FALLBACK (kernel tidak mendukung tcp_bbr)') }}"
+          - "[TCP BBR REPORT] Sysctl   : {{ bbr_verify.stdout_lines if bbr_verify.rc == 0 else ['N/A'] }}"
+          - "=================================================================="
+
+  handlers:
+    - name: Reload BBR sysctl
+      ansible.builtin.command: sysctl -e -p /etc/sysctl.d/97-infra-kit-bbr.conf
+      changed_when: true

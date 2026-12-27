@@ -1,0 +1,234 @@
+---
+- name: Stage 17 | Install & Configure Prometheus Node Exporter (All Target Hosts)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_ne_version: "{{ node_exporter_version | default('1.13.1') }}"
+    effective_ne_bind_host: "{{ node_exporter_bind_host | default('127.0.0.1') }}"
+    effective_ne_port: "{{ node_exporter_port | default(9100) }}"
+    ne_arch_map:
+      x86_64: "amd64"
+      aarch64: "arm64"
+      armv7l: "armv7"
+
+  tasks:
+    - name: Determine CPU architecture and local check host for Node Exporter
+      ansible.builtin.set_fact:
+        ne_arch: "{{ ne_arch_map[ansible_architecture] | default('') }}"
+        ne_check_host: "{{ '127.0.0.1' if effective_ne_bind_host in ['0.0.0.0', '::', ''] else effective_ne_bind_host }}"
+        ne_nologin_shell: "{{ '/usr/sbin/nologin' if ansible_os_family == 'Debian' else '/sbin/nologin' }}"
+
+    - name: Assert CPU architecture is supported by official Node Exporter releases
+      ansible.builtin.assert:
+        that:
+          - "ne_arch | length > 0"
+        fail_msg: "GAGAL: Arsitektur CPU '{{ ansible_architecture }}' belum dipetakan untuk rilis binary Node Exporter."
+
+    - name: Debian Family | Install prerequisite packages (tar, gzip, ca-certificates)
+      ansible.builtin.apt:
+        name:
+          - tar
+          - gzip
+          - ca-certificates
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: RedHat Family | Install prerequisite packages
+      ansible.builtin.package:
+        name:
+          - tar
+          - gzip
+          - ca-certificates
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: SUSE Family | Install prerequisite packages via zypper
+      ansible.builtin.command: zypper --non-interactive install -y tar gzip ca-certificates
+      when: ansible_os_family == "Suse"
+      register: suse_ne_prereq
+      changed_when: "'Nothing to do.' not in suse_ne_prereq.stdout"
+
+    - name: Archlinux Family | Install prerequisite packages via pacman
+      ansible.builtin.command: pacman -Sy --noconfirm --needed tar gzip ca-certificates
+      when: ansible_os_family == "Archlinux"
+      register: arch_ne_prereq
+      changed_when: "'there is nothing to do' not in arch_ne_prereq.stdout"
+
+    - name: Alpine Family | Install prerequisite packages via apk
+      ansible.builtin.command: apk add --no-cache tar gzip ca-certificates
+      when: ansible_os_family == "Alpine"
+      register: alpine_ne_prereq
+      changed_when: "'Installing' in alpine_ne_prereq.stdout"
+
+    - name: Gentoo Family | Install prerequisite packages via emerge
+      ansible.builtin.command: emerge --noreplace app-arch/tar app-arch/gzip app-misc/ca-certificates
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_ne_prereq
+      changed_when: "'>>> Installing' in gentoo_ne_prereq.stdout"
+
+    - name: Ensure node_exporter system group exists
+      ansible.builtin.group:
+        name: node_exporter
+        system: true
+        state: present
+
+    - name: Ensure node_exporter system user exists
+      ansible.builtin.user:
+        name: node_exporter
+        group: node_exporter
+        system: true
+        create_home: false
+        shell: "{{ ne_nologin_shell }}"
+        state: present
+
+    - name: Check currently installed Node Exporter version
+      ansible.builtin.shell: /usr/local/bin/node_exporter --version 2>&1
+      register: ne_current_ver
+      failed_when: false
+      changed_when: false
+
+    - name: Determine whether Node Exporter binary needs installation or upgrade
+      ansible.builtin.set_fact:
+        ne_needs_install: "{{ (ne_current_ver.rc != 0) or (effective_ne_version not in (ne_current_ver.stdout | default(''))) }}"
+
+    - name: Download Node Exporter release archive
+      ansible.builtin.get_url:
+        url: "https://github.com/prometheus/node_exporter/releases/download/v{{ effective_ne_version }}/node_exporter-{{ effective_ne_version }}.linux-{{ ne_arch }}.tar.gz"
+        dest: "/tmp/node_exporter-{{ effective_ne_version }}.tar.gz"
+        mode: "0644"
+      when: ne_needs_install | bool
+
+    - name: Extract Node Exporter release archive
+      ansible.builtin.unarchive:
+        src: "/tmp/node_exporter-{{ effective_ne_version }}.tar.gz"
+        dest: /tmp
+        remote_src: true
+      when: ne_needs_install | bool
+
+    - name: Install node_exporter binary to /usr/local/bin
+      ansible.builtin.copy:
+        src: "/tmp/node_exporter-{{ effective_ne_version }}.linux-{{ ne_arch }}/node_exporter"
+        dest: /usr/local/bin/node_exporter
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+      when: ne_needs_install | bool
+      notify: Restart node_exporter
+
+    - name: Clean up temporary Node Exporter download files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/node_exporter-{{ effective_ne_version }}.tar.gz"
+        - "/tmp/node_exporter-{{ effective_ne_version }}.linux-{{ ne_arch }}"
+      when: ne_needs_install | bool
+
+    - name: systemd | Deploy /etc/systemd/system/node_exporter.service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/node_exporter.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          [Unit]
+          Description=Prometheus Node Exporter
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          User=node_exporter
+          Group=node_exporter
+          Type=simple
+          ExecStart=/usr/local/bin/node_exporter \
+            --web.listen-address={{ effective_ne_bind_host }}:{{ effective_ne_port }}
+          Restart=on-failure
+          RestartSec=5s
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+
+          [Install]
+          WantedBy=multi-user.target
+      when: ansible_service_mgr == "systemd"
+      register: ne_systemd_unit
+      notify: Restart node_exporter
+
+    - name: systemd | Reload systemd daemon when unit changed
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when:
+        - ansible_service_mgr == "systemd"
+        - ne_systemd_unit.changed | default(false)
+
+    - name: OpenRC | Deploy /etc/init.d/node_exporter
+      ansible.builtin.copy:
+        dest: /etc/init.d/node_exporter
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/sbin/openrc-run
+          # Managed by Ansible (Infra-Kit)
+
+          name="node_exporter"
+          description="Prometheus Node Exporter"
+          command="/usr/local/bin/node_exporter"
+          command_args="--web.listen-address={{ effective_ne_bind_host }}:{{ effective_ne_port }}"
+          command_user="node_exporter:node_exporter"
+          command_background="yes"
+          pidfile="/run/${RC_SVCNAME}.pid"
+
+          depend() {
+            need net
+            after firewall
+          }
+      when: ansible_service_mgr != "systemd"
+      notify: Restart node_exporter
+
+    - name: Enable and start node_exporter service
+      ansible.builtin.service:
+        name: node_exporter
+        enabled: true
+        state: started
+
+    - name: Flush handlers to apply Node Exporter changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Self-Test 1 | Check Node Exporter metrics endpoint
+      ansible.builtin.uri:
+        url: "http://{{ ne_check_host }}:{{ effective_ne_port }}/metrics"
+        status_code: 200
+      register: ne_metrics
+      retries: 6
+      delay: 2
+      until: ne_metrics.status == 200
+
+    - name: Self-Test 2 | Assert Node Exporter metrics endpoint is HTTP 200
+      ansible.builtin.assert:
+        that:
+          - "ne_metrics.status == 200"
+        fail_msg: "GAGAL: Node Exporter tidak merespons di http://{{ ne_check_host }}:{{ effective_ne_port }}/metrics"
+        success_msg: "SUKSES: Node Exporter v{{ effective_ne_version }} aktif dan menyajikan metrik."
+
+    - name: Self-Test Summary | Display Node Exporter report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[NODE EXPORTER REPORT] Host       : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[NODE EXPORTER REPORT] Version    : v{{ effective_ne_version }} (arch={{ ne_arch }})"
+          - "[NODE EXPORTER REPORT] Listen URL : http://{{ effective_ne_bind_host }}:{{ effective_ne_port }}/metrics"
+          - "[NODE EXPORTER REPORT] Firewall   : Dikelola terpusat di playbooks/22-firewall.yml"
+          - "=================================================================="
+
+  handlers:
+    - name: Restart node_exporter
+      ansible.builtin.service:
+        name: node_exporter
+        state: restarted

@@ -1,0 +1,264 @@
+---
+- name: Stage 23 | Install & Configure Fail2ban Intrusion Prevention
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_f2b_ssh_port: "{{ fail2ban_ssh_port | default(ssh_target_port | default(20022)) }}"
+    fail2ban_bantime: "1h"
+    fail2ban_findtime: "10m"
+    fail2ban_maxretry: 5
+    fail2ban_ignoreip: "127.0.0.1/8 ::1"
+
+  tasks:
+    # ==================================================================
+    # 1. PREFLIGHT REPOSITORY & INSTALASI FAIL2BAN (6 FAMILY LINUX)
+    # ==================================================================
+    - name: RedHat Family | Verify EPEL repository is already enabled (except Fedora)
+      ansible.builtin.shell: |
+        if command -v dnf >/dev/null 2>&1; then
+          dnf repolist --enabled | grep -qi epel
+        else
+          yum repolist enabled | grep -qi epel
+        fi
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+      register: epel_preflight
+      failed_when: false
+      changed_when: false
+
+    - name: RedHat Family | Assert EPEL repository is available before installing fail2ban
+      ansible.builtin.assert:
+        that:
+          - epel_preflight.rc == 0
+        fail_msg: "GAGAL: Repositori EPEL belum aktif pada {{ inventory_hostname }}. Jalankan playbooks/02-epel-repo.yml terlebih dahulu."
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+
+    - name: Debian Family | Install fail2ban and python3-systemd
+      ansible.builtin.apt:
+        name:
+          - fail2ban
+          - python3-systemd
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: RedHat Family | Install fail2ban, fail2ban-firewalld, and python3-systemd
+      ansible.builtin.package:
+        name:
+          - fail2ban
+          - fail2ban-firewalld
+          - python3-systemd
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: SUSE Family | Install fail2ban and python-systemd via zypper
+      ansible.builtin.command: zypper --non-interactive install -y fail2ban python-systemd
+      when: ansible_os_family == "Suse"
+      register: suse_f2b_install
+      changed_when: "'Nothing to do.' not in suse_f2b_install.stdout"
+
+    - name: Archlinux Family | Install fail2ban and python-systemd via pacman
+      ansible.builtin.command: pacman -Sy --noconfirm --needed fail2ban python-systemd
+      when: ansible_os_family == "Archlinux"
+      register: arch_f2b_install
+      changed_when: "'there is nothing to do' not in arch_f2b_install.stdout"
+
+    - name: Alpine Family | Install fail2ban, fail2ban-openrc, python3, and nftables/iptables via apk
+      ansible.builtin.command: apk add --no-cache fail2ban fail2ban-openrc python3 iptables
+      when: ansible_os_family == "Alpine"
+      register: alpine_f2b_install
+      changed_when: "'Installing' in alpine_f2b_install.stdout"
+
+    - name: Gentoo Family | Install fail2ban via emerge
+      ansible.builtin.command: emerge --noreplace net-analyzer/fail2ban
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_f2b_install
+      changed_when: "'>>> Installing' in gentoo_f2b_install.stdout"
+
+    # ==================================================================
+    # 2. DETEKSI FIREWALL AKTIF (BANACTION ADAPTIF) & SERVICE LOGS
+    # ==================================================================
+    - name: Detect active firewall backend for fail2ban banaction
+      ansible.builtin.shell: |
+        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+          echo "firewalld"
+        elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+          echo "ufw"
+        elif command -v nft >/dev/null 2>&1 && nft list tables 2>/dev/null | grep -q .; then
+          echo "nftables"
+        else
+          echo "iptables"
+        fi
+      register: detected_fw_for_f2b
+      changed_when: false
+
+    - name: Map adaptive banaction and SSH filter settings
+      ansible.builtin.set_fact:
+        f2b_banaction: >-
+          {{
+            'firewallcmd-rich-rules[actiontype=<multiport>]' if (detected_fw_for_f2b.stdout | trim == 'firewalld')
+            else ('ufw' if (detected_fw_for_f2b.stdout | trim == 'ufw')
+            else ('nftables-multiport' if (detected_fw_for_f2b.stdout | trim == 'nftables') else 'iptables-multiport'))
+          }}
+        f2b_banaction_allports: >-
+          {{
+            'firewallcmd-rich-rules[actiontype=<allports>]' if (detected_fw_for_f2b.stdout | trim == 'firewalld')
+            else ('ufw' if (detected_fw_for_f2b.stdout | trim == 'ufw')
+            else ('nftables-allports' if (detected_fw_for_f2b.stdout | trim == 'nftables') else 'iptables-allports'))
+          }}
+
+    - name: Check if crucial web/system logs exist on host
+      ansible.builtin.stat:
+        path: "{{ item.log }}"
+      loop:
+        - { name: "nginx", log: "/var/log/nginx/error.log" }
+        - { name: "apache_debian", log: "/var/log/apache2/error.log" }
+        - { name: "apache_redhat", log: "/var/log/httpd/error_log" }
+        - { name: "alpine_messages", log: "/var/log/messages" }
+      register: crucial_logs_stat
+
+    - name: Map detected service logs
+      ansible.builtin.set_fact:
+        has_nginx_log: "{{ (crucial_logs_stat.results | selectattr('item.name', 'equalto', 'nginx') | first).stat.exists }}"
+        has_apache_deb_log: "{{ (crucial_logs_stat.results | selectattr('item.name', 'equalto', 'apache_debian') | first).stat.exists }}"
+        has_apache_rhel_log: "{{ (crucial_logs_stat.results | selectattr('item.name', 'equalto', 'apache_redhat') | first).stat.exists }}"
+
+    # ==================================================================
+    # 3. KONFIGURASI JAIL.LOCAL & AKTIVASI SERVICE
+    # ==================================================================
+    - name: Ensure /var/log/fail2ban.log exists for recidive jail
+      ansible.builtin.file:
+        path: /var/log/fail2ban.log
+        state: touch
+        mode: "0640"
+        modification_time: preserve
+        access_time: preserve
+
+    - name: Ensure /var/log/messages exists on Alpine if syslog has not created it yet
+      ansible.builtin.file:
+        path: /var/log/messages
+        state: touch
+        mode: "0640"
+        modification_time: preserve
+        access_time: preserve
+      when: ansible_os_family == "Alpine"
+
+    - name: Deploy /etc/fail2ban/jail.local
+      ansible.builtin.copy:
+        dest: /etc/fail2ban/jail.local
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          [DEFAULT]
+          ignoreip = {{ fail2ban_ignoreip }}
+          bantime  = {{ fail2ban_bantime }}
+          findtime = {{ fail2ban_findtime }}
+          maxretry = {{ fail2ban_maxretry }}
+          backend  = {{ 'systemd' if ansible_service_mgr == 'systemd' else 'auto' }}
+          banaction = {{ f2b_banaction }}
+          banaction_allports = {{ f2b_banaction_allports }}
+
+          # --- SSH (Port {{ effective_f2b_ssh_port }}) ---
+          [sshd]
+          enabled  = true
+          port     = {{ effective_f2b_ssh_port }}
+          maxretry = {{ fail2ban_maxretry }}
+          bantime  = {{ fail2ban_bantime }}
+          {% if ansible_os_family == 'Alpine' %}
+          filter   = alpine-sshd
+          logpath  = /var/log/messages
+          {% elif ansible_service_mgr != 'systemd' %}
+          logpath  = /var/log/messages
+          {% endif %}
+
+          {% if has_nginx_log %}
+          # --- Nginx HTTP/HTTPS (80, 443) ---
+          [nginx-http-auth]
+          enabled  = true
+          port     = http,https
+          logpath  = /var/log/nginx/error.log
+
+          [nginx-botsearch]
+          enabled  = true
+          port     = http,https
+          logpath  = /var/log/nginx/error.log
+          {% endif %}
+
+          {% if has_apache_deb_log or has_apache_rhel_log %}
+          # --- Apache HTTP/HTTPS (80, 443) ---
+          [apache-auth]
+          enabled  = true
+          port     = http,https
+          logpath  = {{ '/var/log/apache2/error.log' if has_apache_deb_log else '/var/log/httpd/error_log' }}
+          {% endif %}
+
+          # --- Ban Permanen/Lama untuk Penyerang Berulang ---
+          [recidive]
+          enabled  = true
+          backend  = auto
+          logpath  = /var/log/fail2ban.log
+          bantime  = 1w
+          findtime = 1d
+          maxretry = 3
+      notify: Restart fail2ban
+
+    - name: Enable and start fail2ban service
+      ansible.builtin.service:
+        name: fail2ban
+        state: started
+        enabled: true
+
+    - name: Flush handlers to apply fail2ban configuration
+      ansible.builtin.meta: flush_handlers
+
+    # ==================================================================
+    # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Self-Test 1 | Check fail2ban service active status
+      ansible.builtin.command: "{{ 'systemctl is-active fail2ban' if ansible_service_mgr == 'systemd' else 'rc-service fail2ban status' }}"
+      register: f2b_service_status
+      changed_when: false
+
+    - name: Self-Test 2 | Check fail2ban global status
+      ansible.builtin.command: fail2ban-client status
+      register: f2b_global_status
+      changed_when: false
+
+    - name: Self-Test 3 | Check fail2ban sshd jail status
+      ansible.builtin.command: fail2ban-client status sshd
+      register: f2b_sshd_status
+      changed_when: false
+
+    - name: Self-Test 4 | Assert fail2ban service and sshd jail are active
+      ansible.builtin.assert:
+        that:
+          - "f2b_service_status.rc == 0"
+          - "'sshd' in f2b_global_status.stdout"
+          - "f2b_sshd_status.rc == 0"
+        fail_msg: "GAGAL: Fail2ban jail 'sshd' tidak aktif! Output: {{ f2b_global_status.stdout }}"
+        success_msg: "SUKSES: Fail2ban aktif ({{ f2b_banaction }}) dan melindungi SSH port {{ effective_f2b_ssh_port }}."
+
+    - name: Self-Test Summary | Display Fail2ban report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[FAIL2BAN REPORT] Host        : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[FAIL2BAN REPORT] Banaction   : {{ f2b_banaction }}"
+          - "[FAIL2BAN REPORT] SSH Port    : {{ effective_f2b_ssh_port }} (maxretry={{ fail2ban_maxretry }}, bantime={{ fail2ban_bantime }})"
+          - "[FAIL2BAN REPORT] Active Jails:"
+          - "{{ f2b_global_status.stdout_lines }}"
+          - "[FAIL2BAN REPORT] SSHD Jail   :"
+          - "{{ f2b_sshd_status.stdout_lines }}"
+          - "=================================================================="
+
+  handlers:
+    - name: Restart fail2ban
+      ansible.builtin.service:
+        name: fail2ban
+        state: restarted
