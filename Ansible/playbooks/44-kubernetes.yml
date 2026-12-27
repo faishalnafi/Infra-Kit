@@ -1,0 +1,814 @@
+---
+- name: Stage 44 | Install & Bootstrap Kubernetes Cluster (kubeadm + containerd + CNI, Opt-In, All 6 OS Families)
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_k8s_version: "{{ kubernetes_minor_version | default('v1.32', true) | string | trim }}"
+    effective_k8s_pod_cidr: "{{ kubernetes_pod_network_cidr | default('10.244.0.0/16', true) | string | trim }}"
+    effective_k8s_svc_cidr: "{{ kubernetes_service_cidr | default('10.96.0.0/12', true) | string | trim }}"
+    effective_k8s_cni: "{{ kubernetes_cni_plugin | default('flannel', true) | string | trim | lower }}"
+    effective_calico_ver: "{{ kubernetes_calico_version | default('v3.28.0', true) | string | trim }}"
+    effective_k8s_disable_swap: "{{ kubernetes_disable_swap | default(true) | bool }}"
+    effective_k8s_cp_endpoint: "{{ kubernetes_control_plane_endpoint | default('', true) | string | trim }}"
+    effective_k8s_allow_cp_sched: "{{ kubernetes_allow_control_plane_scheduling | default(true) | bool }}"
+    effective_k8s_skip_hw: "{{ kubernetes_skip_hw_check | default(false) | bool }}"
+    effective_primary_user: "{{ primary_user | default('nafi', true) | string | trim }}"
+    kubeadm_api_version: "{{ 'kubeadm.k8s.io/v1beta4' if ((effective_k8s_version.split('.')[1] | int) >= 31) else 'kubeadm.k8s.io/v1beta3' }}"
+    k8s_advertise_addr: "{{ ansible_default_ipv4.address | default(ansible_host | default('127.0.0.1')) }}"
+    k8s_master_group: "k8s_masters"
+    k8s_worker_group: "k8s_workers"
+
+  tasks:
+    # ==================================================================
+    # 1. PREFLIGHT: VALIDASI VARIABEL, FIREWALL MULTI-NODE, HARDWARE & PERAN NODE
+    # ==================================================================
+    - name: Validate Kubernetes cluster configuration parameters
+      ansible.builtin.assert:
+        that:
+          - "effective_k8s_version is match('^v1\\.[0-9]+$')"
+          - "effective_k8s_cni in ['flannel', 'calico', 'none']"
+          - "(effective_k8s_pod_cidr | length) > 0"
+          - "(effective_k8s_svc_cidr | length) > 0"
+          - "ansible_architecture in ['x86_64', 'aarch64']"
+        fail_msg: "GAGAL: Konfigurasi Kubernetes tidak valid atau arsitektur '{{ ansible_architecture }}' tidak didukung (wajib x86_64/aarch64)."
+
+    - name: Assert minimum hardware memory (>= 1700 MB RAM) for kubeadm
+      ansible.builtin.assert:
+        that:
+          - "(ansible_memtotal_mb | default(0) | int) >= 1700"
+        fail_msg: "GAGAL: RAM {{ ansible_memtotal_mb | default(0) }} MB < 1700 MB (syarat minimum Kubernetes kubeadm). Override hanya untuk lab dengan -e kubernetes_skip_hw_check=true."
+      when: not (effective_k8s_skip_hw | bool)
+
+    - name: Preflight check host firewall permits Kubernetes ports (6443/tcp & 10250/tcp) when multi-node
+      ansible.builtin.shell: |
+        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+          firewall-cmd --list-ports | grep -qE "(^|\s)6443/tcp(\s|$)" && firewall-cmd --list-ports | grep -qE "(^|\s)10250/tcp(\s|$)"
+        elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+          ufw status | grep -qE "^6443/tcp\b.*ALLOW" && ufw status | grep -qE "^10250/tcp\b.*ALLOW"
+        elif command -v nft >/dev/null 2>&1 && nft list table inet infra_kit_filter >/dev/null 2>&1; then
+          nft list table inet infra_kit_filter | grep -qE "[^0-9]6443[^0-9]" && nft list table inet infra_kit_filter | grep -qE "[^0-9]10250[^0-9]"
+        fi
+      when: (ansible_play_hosts | length) > 1
+      register: k8s_fw_preflight
+      failed_when: false
+      changed_when: false
+
+    - name: Assert firewall permits Kubernetes cluster ports on multi-node deployment
+      ansible.builtin.assert:
+        that:
+          - "k8s_fw_preflight.rc == 0"
+        fail_msg: "GAGAL: Firewall aktif pada cluster multi-node tetapi port Kubernetes (6443, 2379-2380, 10250, 10257, 10259, 8472/udp) belum dibuka. Jalankan playbooks/23-firewall.yml -e 'firewall_open_kubernetes=true' terlebih dahulu!"
+      when: (ansible_play_hosts | length) > 1
+
+    - name: RedHat Family | Ensure container-selinux package is present when SELinux is active
+      ansible.builtin.package:
+        name: container-selinux
+        state: present
+      when: ansible_os_family == "RedHat"
+      failed_when: false
+
+    - name: Determine Kubernetes control plane and worker roles for this host
+      ansible.builtin.set_fact:
+        k8s_has_explicit_groups: "{{ (groups.get(k8s_master_group, []) | length) > 0 }}"
+        k8s_primary_master: >-
+          {{
+            groups[k8s_master_group][0]
+            if ((groups.get(k8s_master_group, []) | length) > 0)
+            else ansible_play_hosts[0]
+          }}
+
+    - name: Set boolean Kubernetes node role flags
+      ansible.builtin.set_fact:
+        k8s_is_primary_master: "{{ inventory_hostname == k8s_primary_master }}"
+        k8s_is_master: >-
+          {{
+            (inventory_hostname in groups.get(k8s_master_group, []))
+            if (k8s_has_explicit_groups | bool)
+            else (inventory_hostname == k8s_primary_master)
+          }}
+        k8s_is_worker: >-
+          {{
+            (inventory_hostname in groups.get(k8s_worker_group, []))
+            if (k8s_has_explicit_groups | bool)
+            else (inventory_hostname != k8s_primary_master)
+          }}
+        k8s_cgroup_driver: "{{ 'systemd' if ansible_service_mgr == 'systemd' else 'cgroupfs' }}"
+
+    # ==================================================================
+    # 2. DISABLE SWAP & KONFIGURASI KERNEL MODULES + SYSCTL K8S
+    # ==================================================================
+    - name: Check active swap devices via /proc/swaps
+      ansible.builtin.shell: "awk 'NR>1 {print $1}' /proc/swaps"
+      register: k8s_active_swaps
+      changed_when: false
+      when: effective_k8s_disable_swap | bool
+
+    - name: Disable active swap immediately for Kubernetes kubelet compliance
+      ansible.builtin.command: swapoff -a
+      when:
+        - effective_k8s_disable_swap | bool
+        - (k8s_active_swaps.stdout | default('') | trim | length) > 0
+      changed_when: true
+
+    - name: Check whether /etc/fstab exists
+      ansible.builtin.stat:
+        path: /etc/fstab
+      register: k8s_fstab_stat
+      when: effective_k8s_disable_swap | bool
+
+    - name: Comment out swap entries in /etc/fstab so swap stays disabled across reboots
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^([^#\n].*\s+swap\s+.*)$'
+        replace: '# [disabled-by-infra-kit-k8s] \1'
+      when:
+        - effective_k8s_disable_swap | bool
+        - k8s_fstab_stat.stat.exists | default(false)
+
+    - name: Ensure /etc/modules-load.d and /etc/sysctl.d directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - /etc/modules-load.d
+        - /etc/sysctl.d
+
+    - name: Load required kernel modules (overlay and br_netfilter)
+      ansible.builtin.command: "modprobe {{ item }}"
+      loop:
+        - overlay
+        - br_netfilter
+      register: k8s_modprobe
+      failed_when: false
+      changed_when: false
+
+    - name: Persist kernel modules in /etc/modules-load.d/k8s.conf
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/k8s.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit Stage 44)
+          overlay
+          br_netfilter
+
+    - name: Alpine Family | Persist overlay and br_netfilter in /etc/modules
+      ansible.builtin.lineinfile:
+        path: /etc/modules
+        create: true
+        mode: "0644"
+        line: "{{ item }}"
+      loop:
+        - overlay
+        - br_netfilter
+      when: ansible_os_family == "Alpine"
+
+    - name: Deploy Kubernetes bridge and forwarding parameters in /etc/sysctl.d/96-infra-kit-k8s.conf
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/96-infra-kit-k8s.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit Stage 44)
+          net.bridge.bridge-nf-call-iptables = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.ipv4.ip_forward = 1
+      notify: Reload k8s sysctl
+
+    - name: OpenRC | Ensure sysctl boot service is enabled for persistence
+      ansible.builtin.service:
+        name: sysctl
+        enabled: true
+        state: started
+      when: ansible_service_mgr != "systemd"
+
+    - name: Flush handlers to apply Kubernetes sysctl settings immediately
+      ansible.builtin.meta: flush_handlers
+
+    # ==================================================================
+    # 3. INSTALASI & KONFIGURASI CONTAINERD CRI (SEMUA 6 FAMILY LINUX)
+    # ==================================================================
+    - name: Check whether containerd binary is already installed
+      ansible.builtin.shell: "command -v containerd >/dev/null 2>&1"
+      register: containerd_bin_check
+      failed_when: false
+      changed_when: false
+
+    - name: Debian Family | Install containerd package when missing
+      ansible.builtin.apt:
+        name: containerd
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when:
+        - containerd_bin_check.rc != 0
+        - ansible_os_family == "Debian"
+
+    - name: RedHat Family | Check if containerd or containerd.io is available in enabled repos
+      ansible.builtin.shell: |
+        (command -v dnf >/dev/null 2>&1 && (dnf -q info containerd >/dev/null 2>&1 || dnf -q info containerd.io >/dev/null 2>&1)) || \
+        (command -v yum >/dev/null 2>&1 && (yum -q info containerd >/dev/null 2>&1 || yum -q info containerd.io >/dev/null 2>&1))
+      when:
+        - containerd_bin_check.rc != 0
+        - ansible_os_family == "RedHat"
+      register: rhel_containerd_probe
+      failed_when: false
+      changed_when: false
+
+    - name: RedHat Family | Add official Docker CE repository only for containerd.io when not yet present
+      ansible.builtin.get_url:
+        url: "https://download.docker.com/linux/{{ 'fedora' if ansible_distribution == 'Fedora' else ('rhel' if ansible_distribution == 'RedHat' else 'centos') }}/docker-ce.repo"
+        dest: /etc/yum.repos.d/docker-ce.repo
+        owner: root
+        group: root
+        mode: "0644"
+      when:
+        - containerd_bin_check.rc != 0
+        - ansible_os_family == "RedHat"
+        - (rhel_containerd_probe.rc | default(1)) != 0
+
+    - name: RedHat Family | Install containerd runtime package
+      ansible.builtin.package:
+        name: "{{ 'containerd' if (rhel_containerd_probe.rc | default(1)) == 0 else 'containerd.io' }}"
+        state: present
+      when:
+        - containerd_bin_check.rc != 0
+        - ansible_os_family == "RedHat"
+
+    - name: SUSE Family | Install containerd via zypper
+      ansible.builtin.command: zypper --non-interactive install -y containerd
+      when:
+        - containerd_bin_check.rc != 0
+        - ansible_os_family == "Suse"
+      register: suse_containerd_install
+      changed_when: "'Nothing to do.' not in suse_containerd_install.stdout"
+
+    - name: Archlinux Family | Install containerd via pacman
+      ansible.builtin.command: pacman -Sy --noconfirm --needed containerd
+      when:
+        - containerd_bin_check.rc != 0
+        - ansible_os_family == "Archlinux"
+      register: arch_containerd_install
+      changed_when: "'there is nothing to do' not in arch_containerd_install.stdout"
+
+    - name: Alpine Family | Install containerd and containerd-openrc via apk
+      ansible.builtin.command: apk add --no-cache containerd containerd-openrc
+      when:
+        - containerd_bin_check.rc != 0
+        - ansible_os_family == "Alpine"
+      register: alpine_containerd_install
+      changed_when: "'Installing' in alpine_containerd_install.stdout"
+
+    - name: Gentoo Family | Install containerd via emerge
+      ansible.builtin.command: emerge --noreplace app-containers/containerd
+      when:
+        - containerd_bin_check.rc != 0
+        - ansible_os_family == "Gentoo"
+      register: gentoo_containerd_install
+      changed_when: "'>>> Installing' in gentoo_containerd_install.stdout"
+
+    - name: Ensure /etc/containerd directory exists
+      ansible.builtin.file:
+        path: /etc/containerd
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Check whether /etc/containerd/config.toml needs CRI & cgroup configuration
+      ansible.builtin.shell: |
+        cfg="/etc/containerd/config.toml"
+        desired="{{ 'true' if k8s_cgroup_driver == 'systemd' else 'false' }}"
+        if [ ! -s "$cfg" ]; then
+          echo "missing"
+        elif grep -qE 'disabled_plugins\s*=.*cri' "$cfg" 2>/dev/null; then
+          echo "cri_disabled"
+        elif ! grep -q "SystemdCgroup = ${desired}" "$cfg" 2>/dev/null; then
+          echo "wrong_cgroup"
+        else
+          echo "ok"
+        fi
+      register: containerd_cfg_state
+      changed_when: false
+
+    - name: Generate and configure /etc/containerd/config.toml with CRI enabled and SystemdCgroup={{ k8s_cgroup_driver == 'systemd' }}
+      ansible.builtin.shell: |
+        containerd config default > /etc/containerd/config.toml
+        {% if k8s_cgroup_driver == 'systemd' %}
+        sed -i -E 's/SystemdCgroup\s*=\s*false/SystemdCgroup = true/g' /etc/containerd/config.toml
+        {% else %}
+        sed -i -E 's/SystemdCgroup\s*=\s*true/SystemdCgroup = false/g' /etc/containerd/config.toml
+        {% endif %}
+      when: (containerd_cfg_state.stdout | trim) != "ok"
+      notify: Restart containerd for k8s
+      changed_when: true
+
+    - name: Ensure containerd service is enabled and started
+      ansible.builtin.service:
+        name: containerd
+        enabled: true
+        state: started
+
+    - name: Flush handlers to apply updated containerd CRI configuration before kubeadm
+      ansible.builtin.meta: flush_handlers
+
+    # ==================================================================
+    # 4. INSTALASI KUBEADM, KUBELET & KUBECTL (RESMI PKGS.K8S.IO & NATIVE REPO)
+    # ==================================================================
+    - name: Debian Family | Install Kubernetes APT prerequisites
+      ansible.builtin.apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - conntrack
+          - socat
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: Debian Family | Ensure /etc/apt/keyrings exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: ansible_os_family == "Debian"
+
+    - name: Debian Family | Download official Kubernetes GPG release key ({{ effective_k8s_version }})
+      ansible.builtin.get_url:
+        url: "https://pkgs.k8s.io/core:/stable:/{{ effective_k8s_version }}/deb/Release.key"
+        dest: "/tmp/kubernetes-{{ effective_k8s_version }}.release.key"
+        mode: "0644"
+      when: ansible_os_family == "Debian"
+      register: k8s_gpg_dl
+
+    - name: Debian Family | Dearmor Kubernetes GPG key into /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+      ansible.builtin.command: "gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg /tmp/kubernetes-{{ effective_k8s_version }}.release.key"
+      when: ansible_os_family == "Debian"
+      changed_when: k8s_gpg_dl.changed | default(false)
+
+    - name: Debian Family | Clean up temporary Kubernetes GPG key download
+      ansible.builtin.file:
+        path: "/tmp/kubernetes-{{ effective_k8s_version }}.release.key"
+        state: absent
+      when: ansible_os_family == "Debian"
+
+    - name: Debian Family | Configure official pkgs.k8s.io APT repository ({{ effective_k8s_version }})
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/kubernetes.list
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit Stage 44)
+          deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/{{ effective_k8s_version }}/deb/ /
+      when: ansible_os_family == "Debian"
+      register: k8s_deb_repo
+
+    - name: Debian Family | Install kubelet, kubeadm, and kubectl
+      ansible.builtin.apt:
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+        state: present
+        update_cache: "{{ k8s_deb_repo.changed | default(false) }}"
+      when: ansible_os_family == "Debian"
+
+    - name: Debian Family | Place kubelet, kubeadm, and kubectl on apt hold
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop:
+        - kubelet
+        - kubeadm
+        - kubectl
+      when: ansible_os_family == "Debian"
+
+    - name: RedHat Family | Import official pkgs.k8s.io GPG key ({{ effective_k8s_version }})
+      ansible.builtin.rpm_key:
+        key: "https://pkgs.k8s.io/core:/stable:/{{ effective_k8s_version }}/rpm/repodata/repomd.xml.key"
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: RedHat Family | Configure official pkgs.k8s.io RPM repository ({{ effective_k8s_version }})
+      ansible.builtin.copy:
+        dest: /etc/yum.repos.d/kubernetes.repo
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [kubernetes]
+          name=Kubernetes
+          baseurl=https://pkgs.k8s.io/core:/stable:/{{ effective_k8s_version }}/rpm/
+          enabled=1
+          gpgcheck=1
+          gpgkey=https://pkgs.k8s.io/core:/stable:/{{ effective_k8s_version }}/rpm/repodata/repomd.xml.key
+          exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
+      when: ansible_os_family == "RedHat"
+
+    - name: RedHat Family | Install Kubernetes prerequisites (conntrack-tools, socat, iproute-tc)
+      ansible.builtin.package:
+        name:
+          - conntrack-tools
+          - socat
+          - iproute-tc
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: RedHat Family | Install kubelet, kubeadm, and kubectl from pkgs.k8s.io
+      ansible.builtin.dnf:
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+        state: present
+        disable_excludes: kubernetes
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_pkg_mgr in ["dnf", "dnf5"]
+
+    - name: RedHat Family (yum) | Install kubelet, kubeadm, and kubectl from pkgs.k8s.io
+      ansible.builtin.yum:
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+        state: present
+        disable_excludes: kubernetes
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_pkg_mgr == "yum"
+
+    - name: SUSE Family | Import official pkgs.k8s.io GPG key and add Zypper repo
+      ansible.builtin.rpm_key:
+        key: "https://pkgs.k8s.io/core:/stable:/{{ effective_k8s_version }}/rpm/repodata/repomd.xml.key"
+        state: present
+      when: ansible_os_family == "Suse"
+
+    - name: SUSE Family | Configure /etc/zypp/repos.d/kubernetes.repo
+      ansible.builtin.copy:
+        dest: /etc/zypp/repos.d/kubernetes.repo
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [kubernetes]
+          name=Kubernetes
+          baseurl=https://pkgs.k8s.io/core:/stable:/{{ effective_k8s_version }}/rpm/
+          enabled=1
+          gpgcheck=1
+          gpgkey=https://pkgs.k8s.io/core:/stable:/{{ effective_k8s_version }}/rpm/repodata/repomd.xml.key
+      when: ansible_os_family == "Suse"
+
+    - name: SUSE Family | Install kubelet, kubeadm, kubectl, and networking tools via zypper
+      ansible.builtin.shell: >-
+        zypper --non-interactive --gpg-auto-import-keys refresh >/dev/null &&
+        zypper --non-interactive install -y kubelet kubeadm kubectl conntrack-tools socat
+      when: ansible_os_family == "Suse"
+      register: suse_k8s_install
+      changed_when: "'Nothing to do.' not in suse_k8s_install.stdout"
+
+    - name: Archlinux Family | Install kubelet, kubeadm, kubectl, cni-plugins via pacman
+      ansible.builtin.command: pacman -Sy --noconfirm --needed kubelet kubeadm kubectl cni-plugins conntrack-tools socat ethtool
+      when: ansible_os_family == "Archlinux"
+      register: arch_k8s_install
+      changed_when: "'there is nothing to do' not in arch_k8s_install.stdout"
+
+    - name: Alpine Family | Verify community repo has kubeadm and kubelet packages
+      ansible.builtin.shell: "apk update >/dev/null 2>&1 && apk search --exact kubeadm 2>/dev/null | grep -qE '^kubeadm-[0-9]'"
+      when: ansible_os_family == "Alpine"
+      register: alpine_k8s_probe
+      failed_when: false
+      changed_when: false
+
+    - name: Alpine Family | Assert Alpine community repository is active for Kubernetes packages
+      ansible.builtin.assert:
+        that:
+          - "alpine_k8s_probe.rc == 0"
+        fail_msg: "GAGAL: Paket kubeadm/kubelet belum ditemukan pada Alpine Linux. Aktifkan repository 'community' di /etc/apk/repositories lalu jalankan ulang playbook."
+      when: ansible_os_family == "Alpine"
+
+    - name: Alpine Family | Install kubelet, kubeadm, kubectl, cni-plugins, and iptables via apk
+      ansible.builtin.command: apk add --no-cache kubelet kubeadm kubectl cni-plugins conntrack-tools socat iptables ip6tables
+      when: ansible_os_family == "Alpine"
+      register: alpine_k8s_install
+      changed_when: "'Installing' in alpine_k8s_install.stdout"
+
+    - name: Gentoo Family | Install kubelet, kubeadm, kubectl, and cni-plugins via emerge
+      ansible.builtin.command: emerge --noreplace sys-cluster/kubelet sys-cluster/kubeadm sys-cluster/kubectl app-containers/cni-plugins
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_k8s_install
+      changed_when: "'>>> Installing' in gentoo_k8s_install.stdout"
+
+    - name: Ensure kubelet service is enabled on boot
+      ansible.builtin.service:
+        name: kubelet
+        enabled: true
+
+    # ==================================================================
+    # 5. BOOTSTRAP CLUSTER (KUBEADM INIT / CNI / JOIN MULTI-NODE)
+    # ==================================================================
+    - name: Check whether Kubernetes node is already initialized or joined (/etc/kubernetes/kubelet.conf)
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: k8s_kubelet_conf_stat
+
+    - name: Primary Master | Check whether /etc/kubernetes/admin.conf exists
+      ansible.builtin.stat:
+        path: /etc/kubernetes/admin.conf
+      when: k8s_is_primary_master | bool
+      register: k8s_admin_conf_stat
+
+    - name: Primary Master | Ensure /opt/infra-kit/kubernetes directory exists
+      ansible.builtin.file:
+        path: /opt/infra-kit/kubernetes
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+      when: k8s_is_primary_master | bool
+
+    - name: Primary Master | Render kubeadm ClusterConfiguration manifest
+      ansible.builtin.copy:
+        dest: /opt/infra-kit/kubernetes/kubeadm-config.yaml
+        owner: root
+        group: root
+        mode: "0640"
+        content: |
+          # Managed by Ansible (Infra-Kit Stage 44)
+          apiVersion: {{ kubeadm_api_version }}
+          kind: InitConfiguration
+          localAPIEndpoint:
+            advertiseAddress: {{ k8s_advertise_addr }}
+            bindPort: 6443
+          nodeRegistration:
+            criSocket: unix:///run/containerd/containerd.sock
+          ---
+          apiVersion: {{ kubeadm_api_version }}
+          kind: ClusterConfiguration
+          {% if ((effective_k8s_cp_endpoint | length) > 0) or ((groups.get(k8s_master_group, []) | length) > 1) %}
+          controlPlaneEndpoint: "{{ effective_k8s_cp_endpoint if (effective_k8s_cp_endpoint | length > 0) else (k8s_advertise_addr ~ ':6443') }}"
+          {% endif %}
+          networking:
+            podSubnet: {{ effective_k8s_pod_cidr }}
+            serviceSubnet: {{ effective_k8s_svc_cidr }}
+          ---
+          apiVersion: kubelet.config.k8s.io/v1beta1
+          kind: KubeletConfiguration
+          cgroupDriver: {{ k8s_cgroup_driver }}
+          failSwapOn: {{ effective_k8s_disable_swap | bool | lower }}
+      when: k8s_is_primary_master | bool
+
+    - name: Primary Master | Initialize Kubernetes control plane via kubeadm init
+      ansible.builtin.command: >-
+        kubeadm init
+        --config /opt/infra-kit/kubernetes/kubeadm-config.yaml
+        {{ '--ignore-preflight-errors=Swap' if (not (effective_k8s_disable_swap | bool)) else '' }}
+      when:
+        - k8s_is_primary_master | bool
+        - not (k8s_admin_conf_stat.stat.exists | default(false))
+      changed_when: true
+
+    - name: Primary Master | Ensure /root/.kube directory exists and copy admin.conf
+      ansible.builtin.file:
+        path: /root/.kube
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      when: k8s_is_primary_master | bool
+
+    - name: Primary Master | Copy /etc/kubernetes/admin.conf to /root/.kube/config
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: /root/.kube/config
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      when:
+        - k8s_is_primary_master | bool
+        - not ansible_check_mode
+
+    - name: Primary Master | Inspect /etc/passwd to check if primary_user exists for kubeconfig setup
+      ansible.builtin.getent:
+        database: passwd
+      when: k8s_is_primary_master | bool
+
+    - name: Primary Master | Resolve primary_user group name when user exists
+      ansible.builtin.command: "id -gn {{ effective_primary_user }}"
+      register: k8s_primary_user_group
+      changed_when: false
+      when:
+        - k8s_is_primary_master | bool
+        - effective_primary_user in (getent_passwd | default({}))
+
+    - name: Primary Master | Configure ~/.kube/config for '{{ effective_primary_user }}'
+      ansible.builtin.file:
+        path: "{{ getent_passwd[effective_primary_user][4] }}/.kube"
+        state: directory
+        owner: "{{ effective_primary_user }}"
+        group: "{{ k8s_primary_user_group.stdout | trim }}"
+        mode: "0700"
+      when:
+        - k8s_is_primary_master | bool
+        - effective_primary_user in (getent_passwd | default({}))
+
+    - name: Primary Master | Copy admin.conf to '{{ effective_primary_user }}' ~/.kube/config
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: "{{ getent_passwd[effective_primary_user][4] }}/.kube/config"
+        remote_src: true
+        owner: "{{ effective_primary_user }}"
+        group: "{{ k8s_primary_user_group.stdout | trim }}"
+        mode: "0600"
+      when:
+        - k8s_is_primary_master | bool
+        - not ansible_check_mode
+        - effective_primary_user in (getent_passwd | default({}))
+
+    - name: Primary Master | Check if Flannel CNI DaemonSet is already installed
+      ansible.builtin.command: kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-flannel get daemonset kube-flannel-ds
+      when:
+        - k8s_is_primary_master | bool
+        - effective_k8s_cni == "flannel"
+        - not ansible_check_mode
+      register: k8s_flannel_check
+      failed_when: false
+      changed_when: false
+
+    - name: Primary Master | Install Flannel CNI network plugin
+      ansible.builtin.command: kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+      when:
+        - k8s_is_primary_master | bool
+        - effective_k8s_cni == "flannel"
+        - not ansible_check_mode
+        - (k8s_flannel_check.rc | default(1)) != 0
+      changed_when: true
+
+    - name: Primary Master | Check if Calico Tigera Operator is already installed
+      ansible.builtin.command: kubectl --kubeconfig /etc/kubernetes/admin.conf -n tigera-operator get deployment tigera-operator
+      when:
+        - k8s_is_primary_master | bool
+        - effective_k8s_cni == "calico"
+        - not ansible_check_mode
+      register: k8s_calico_check
+      failed_when: false
+      changed_when: false
+
+    - name: Primary Master | Install Calico CNI ({{ effective_calico_ver }}) manifests
+      ansible.builtin.shell: |
+        kubectl --kubeconfig /etc/kubernetes/admin.conf create -f https://raw.githubusercontent.com/projectcalico/calico/{{ effective_calico_ver }}/manifests/tigera-operator.yaml
+        kubectl --kubeconfig /etc/kubernetes/admin.conf create -f https://raw.githubusercontent.com/projectcalico/calico/{{ effective_calico_ver }}/manifests/custom-resources.yaml
+      when:
+        - k8s_is_primary_master | bool
+        - effective_k8s_cni == "calico"
+        - not ansible_check_mode
+        - (k8s_calico_check.rc | default(1)) != 0
+      changed_when: true
+
+    - name: Primary Master | Check whether control-plane node has NoSchedule taint
+      ansible.builtin.shell: "kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes -o jsonpath='{.items[*].spec.taints[*].key}'"
+      when:
+        - k8s_is_primary_master | bool
+        - ((ansible_play_hosts | length) == 1) or (effective_k8s_allow_cp_sched | bool)
+        - not ansible_check_mode
+      register: k8s_cp_taints
+      changed_when: false
+
+    - name: Primary Master | Remove control-plane NoSchedule taint to allow pod scheduling
+      ansible.builtin.shell: |
+        kubectl --kubeconfig /etc/kubernetes/admin.conf taint nodes --all node-role.kubernetes.io/control-plane- || true
+        kubectl --kubeconfig /etc/kubernetes/admin.conf taint nodes --all node-role.kubernetes.io/master- || true
+      when:
+        - k8s_is_primary_master | bool
+        - ((ansible_play_hosts | length) == 1) or (effective_k8s_allow_cp_sched | bool)
+        - not ansible_check_mode
+        - "'node-role.kubernetes.io/control-plane' in (k8s_cp_taints.stdout | default('')) or 'node-role.kubernetes.io/master' in (k8s_cp_taints.stdout | default(''))"
+      changed_when: true
+
+    - name: Primary Master | Generate kubeadm join command for worker nodes
+      ansible.builtin.command: kubeadm token create --print-join-command
+      when:
+        - k8s_is_primary_master | bool
+        - (ansible_play_hosts | length) > 1
+        - not ansible_check_mode
+      register: k8s_join_cmd
+      changed_when: false
+      no_log: true
+
+    - name: Primary Master | Upload control-plane certificates when multi-master HA nodes exist
+      ansible.builtin.shell: "kubeadm init phase upload-certs --upload-certs | tail -n 1"
+      when:
+        - k8s_is_primary_master | bool
+        - (groups.get(k8s_master_group, []) | length) > 1
+        - not ansible_check_mode
+      register: k8s_cert_key_cmd
+      changed_when: true
+      no_log: true
+
+    - name: Secondary Masters | Join Kubernetes cluster as control plane node
+      ansible.builtin.command: >-
+        {{ hostvars[k8s_primary_master].k8s_join_cmd.stdout | trim }}
+        --control-plane
+        --certificate-key {{ hostvars[k8s_primary_master].k8s_cert_key_cmd.stdout | trim }}
+        --apiserver-advertise-address {{ k8s_advertise_addr }}
+        {{ '--ignore-preflight-errors=Swap' if (not (effective_k8s_disable_swap | bool)) else '' }}
+      when:
+        - k8s_is_master | bool
+        - not (k8s_is_primary_master | bool)
+        - not (k8s_kubelet_conf_stat.stat.exists | default(false))
+        - not ansible_check_mode
+      no_log: true
+      changed_when: true
+
+    - name: Workers | Join Kubernetes cluster as worker node
+      ansible.builtin.command: >-
+        {{ hostvars[k8s_primary_master].k8s_join_cmd.stdout | trim }}
+        {{ '--ignore-preflight-errors=Swap' if (not (effective_k8s_disable_swap | bool)) else '' }}
+      when:
+        - k8s_is_worker | bool
+        - not (k8s_kubelet_conf_stat.stat.exists | default(false))
+        - not ansible_check_mode
+      no_log: true
+      changed_when: true
+
+    # ==================================================================
+    # 6. SELF-TEST & VERIFICATION REPORT
+    # ==================================================================
+    - name: Self-Test 1 | Verify containerd service and kubelet binary/config are present
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: test_kubelet_conf
+      when: not ansible_check_mode
+
+    - name: Self-Test 2 | Wait for all cluster nodes to report Ready status on Primary Master
+      ansible.builtin.shell: |
+        kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes --no-headers | awk '{print $2}' | grep -vq '^Ready' && exit 1 || exit 0
+      when:
+        - k8s_is_primary_master | bool
+        - not ansible_check_mode
+        - effective_k8s_cni != "none"
+      register: test_k8s_nodes_ready
+      retries: 24
+      delay: 10
+      until: test_k8s_nodes_ready.rc == 0
+      changed_when: false
+
+    - name: Self-Test 3 | Collect cluster nodes and kube-system pods overview
+      ansible.builtin.shell: |
+        echo "=== NODES ==="
+        kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes -o wide
+        echo "=== SYSTEM PODS ==="
+        kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get pods
+      when:
+        - k8s_is_primary_master | bool
+        - not ansible_check_mode
+      register: test_k8s_overview
+      changed_when: false
+
+    - name: Self-Test 4 | Assert Kubernetes cluster node bootstrapped cleanly
+      ansible.builtin.assert:
+        that:
+          - "test_kubelet_conf.stat.exists | default(false)"
+          - "(not (k8s_is_primary_master | bool)) or ((test_k8s_overview.rc | default(1)) == 0)"
+          - "(not (k8s_is_primary_master | bool)) or (effective_k8s_cni == 'none') or ((test_k8s_nodes_ready.rc | default(1)) == 0)"
+        fail_msg: "GAGAL: Cluster Kubernetes di {{ inventory_hostname }} belum siap/Ready."
+        success_msg: "SUKSES: Node {{ inventory_hostname }} aktif dan terhubung ke cluster Kubernetes."
+      when: not ansible_check_mode
+
+    - name: Self-Test Summary | Display Kubernetes Cluster report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[KUBERNETES REPORT] Host            : {{ inventory_hostname }} ({{ ansible_distribution }} / {{ ansible_os_family }})"
+          - "[KUBERNETES REPORT] Role            : {{ 'Primary Control Plane' if (k8s_is_primary_master | bool) else ('Secondary Control Plane' if (k8s_is_master | bool) else 'Worker Node') }}"
+          - "[KUBERNETES REPORT] Stream / CNI    : {{ effective_k8s_version }} / {{ effective_k8s_cni }}"
+          - "[KUBERNETES REPORT] Pod / Svc CIDR  : {{ effective_k8s_pod_cidr }} | {{ effective_k8s_svc_cidr }}"
+          - "[KUBERNETES REPORT] Cgroup Driver   : {{ k8s_cgroup_driver }}"
+          - "[KUBERNETES REPORT] Firewall        : Dikelola terpusat di playbooks/23-firewall.yml (firewall_open_kubernetes)"
+          - "[KUBERNETES REPORT] Cluster State   :"
+          - "{{ ['check-mode (dry-run)'] if ansible_check_mode else (test_k8s_overview.stdout_lines if (k8s_is_primary_master | bool) else ['Worker tergabung ke control plane ' ~ k8s_primary_master]) }}"
+          - "=================================================================="
+
+  handlers:
+    - name: Reload k8s sysctl
+      ansible.builtin.command: sysctl -e -p /etc/sysctl.d/96-infra-kit-k8s.conf
+      changed_when: true
+
+    - name: Restart containerd for k8s
+      ansible.builtin.service:
+        name: containerd
+        state: restarted

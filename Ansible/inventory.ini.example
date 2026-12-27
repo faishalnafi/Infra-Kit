@@ -38,3 +38,11 @@ ansible_ssh_private_key_file=~/.ssh/id_ed25519
 # [wireguard_clients]
 # debian-01 wireguard_client_address=10.8.0.2/32
 # rocky-01  wireguard_client_address=10.8.0.3/32
+
+# Opsional: tentukan peran node untuk Stage 44 (Kubernetes cluster multi-node).
+# Jika tidak didefinisikan, host pertama menjadi Control Plane dan host lain menjadi Worker.
+# [k8s_masters]
+# ubuntu-01
+#
+# [k8s_workers]
+# debian-01
