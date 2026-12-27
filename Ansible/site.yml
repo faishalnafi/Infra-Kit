@@ -1,17 +1,17 @@
 ---
 # Master Playbook (Modular 1 Playbook = 1 Perintah, Standar Korporasi)
 # Menjalankan seluruh tahapan baseline secara berurutan (Stage 1 s.d. Stage 26),
-# ditambah modul workload/panel/VPN/IaC opt-in (Stage 27 s.d. Stage 38 dengan tag `never`):
+# ditambah modul workload/panel/VPN/IaC/branding opt-in (Stage 27 s.d. Stage 40 dengan tag `never`):
 #  1-3.  Update OS, EPEL repo (RedHat), Unattended Upgrades
 #  4-8.  Timezone WIB, NTP Chrony, Hostname (opsional), Admin User & Sudo, SSH Public Key (opsional jika kosong)
 #  9-16. Monitoring CLI Tools + sysstat, TCP BBR, Kernel Sysctl, Swapfile, VM Memory, Journald, Logrotate, ulimit/file-max
 # 17.    QEMU Guest Agent (khusus VM KVM/QEMU)
 # 18-20. Observability: Node Exporter (semua host), Prometheus Server & Grafana ([monitoring])
 # 21-26. Security Lockdown: Auditd, MAC (SELinux/AppArmor), Firewall terpusat, Fail2ban, Lock Users, SSH Hardening (22 -> 20022)
-# 27-38. Opt-in (tag `never`): Docker, Docker Swarm, Portainer, Nginx Proxy Manager, Dokploy, aaPanel, CyberPanel, Tailscale, WireGuard Server, WireGuard Clients, Ansible, Terraform
+# 27-40. Opt-in (tag `never`): Docker, Docker Swarm, Portainer, Nginx Proxy Manager, Dokploy, aaPanel, CyberPanel, Tailscale, WireGuard Server, WireGuard Clients, Ansible, Terraform, Dynamic MOTD Dashboard, Pre-Login SSH/Console Banner
 #
 # Untuk menjalankan terpisah, panggil langsung file di folder playbooks/
-# atau gunakan --tags (mis. --tags ssh-key / --tags monitoring / --tags docker / --tags ansible,terraform).
+# atau gunakan --tags (mis. --tags ssh-key / --tags branding / --tags monitoring / --tags docker / --tags ansible,terraform).
 
 - name: Stage 1 | Update Linux Servers (All 6 OS Families)
   ansible.builtin.import_playbook: playbooks/01-update-linux.yml
@@ -186,3 +186,11 @@
 - name: Stage 38 | Install & Verify HashiCorp Terraform CLI (Opt-In)
   ansible.builtin.import_playbook: playbooks/38-terraform.yml
   tags: [never, terraform]
+
+- name: Stage 39 | Configure Custom Dynamic MOTD / System Dashboard (Opt-In)
+  ansible.builtin.import_playbook: playbooks/39-motd-dashboard.yml
+  tags: [never, motd, branding]
+
+- name: Stage 40 | Configure Custom Pre-Login SSH & Console Banner (Opt-In)
+  ansible.builtin.import_playbook: playbooks/40-login-banner.yml
+  tags: [never, login-banner, branding]
