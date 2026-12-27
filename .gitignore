@@ -26,3 +26,11 @@ terraform.rc
 !.env.example
 *.pem
 *.key
+
+# Generated WireGuard client configs, keys, and dynamic peer state
+Ansible/wireguard-clients/*.conf
+Ansible/wireguard-clients/*.key
+Ansible/wireguard-clients/*.pub
+Ansible/wireguard-clients/*.psk
+Ansible/wireguard-clients/server-info.yml
+Ansible/wireguard-clients/peers/
