@@ -8,11 +8,12 @@ Reusable Infrastructure as Code (IaC) templates, automation playbooks, container
 ```text
 Infra-Kit/
 ├── AI-Infra/                         # Blueprint infrastruktur AI/LLM & inference stack
-├── Ansible/                          # Playbook automasi server Linux (Stage 1 s.d. Stage 16)
+├── Ansible/                          # Playbook automasi server Linux modular (Stage 1 s.d. Stage 25)
 │   ├── ansible.cfg                   # Konfigurasi global Ansible, output YAML & timer
 │   ├── inventory.ini.example         # Template daftar host & kredensial SSH
-│   ├── site.yml                      # Master playbook (orkestrasi Stage 1 s.d. Stage 16)
-│   └── playbooks/                    # Playbook modular per siklus hidup server
+│   ├── group_vars/                   # Variabel bersama lintas seluruh playbook (all.yml)
+│   ├── site.yml                      # Master playbook (orkestrasi Stage 1 s.d. Stage 25)
+│   └── playbooks/                    # Playbook atomik (1 playbook = 1 perintah/kesatuan utuh)
 ├── Architecture/                     # Diagram topologi, ADR (Architecture Decision Records), & desain sistem
 ├── Databases/                        # Konfigurasi, tuning, & blueprint backup database
 │   └── postgresql/                   # Blueprint PostgreSQL 17
@@ -50,53 +51,73 @@ Konfigurasi global default yang diterapkan ketika perintah dijalankan dari dalam
 - `callbacks_enabled = profile_tasks, timer` — Menampilkan durasi eksekusi setiap task dan total waktu playbook.
 - `[privilege_escalation]` — Mengaktifkan `become = True` dengan `become_method = sudo`.
 
+### Ringkasan `Ansible/group_vars/all.yml`
+Menjadi **sumber kebenaran tunggal (*single source of truth*)** untuk variabel lintas playbook agar tidak ada konfigurasi atau nilai default ganda:
+- `supported_os_families` — Daftar 6 family induk Linux yang didukung.
+- `target_timezone`, `primary_user`, `primary_user_password`, `primary_user_ssh_pubkey`, `allowed_login_users` — Konfigurasi waktu, akun admin, dan whitelist login.
+- `ssh_target_port` (`20022`), `ssh_max_auth_tries`, `ssh_login_grace_time`, `ssh_client_alive_interval`, `ssh_client_alive_count_max`, `ssh_allow_tcp_forwarding`, `ssh_password_authentication` — Parameter SSH hardening terpusat.
+- `site_manage_hostname: false` — Mengontrol apakah eksekusi penuh `site.yml` ikut mengubah hostname VPS (eksekusi mandiri `06-set-hostname.yml` tetap langsung aktif).
+- `prometheus_version`, `prometheus_bind_host`, `prometheus_port`, `node_exporter_version`, `node_exporter_bind_host`, `node_exporter_port`, `grafana_http_addr`, `grafana_http_port`, `grafana_prometheus_url` — Versi, port, dan bind loopback aman untuk stack observabilitas.
+- `firewall_ssh_port`, `firewall_enable_web_ports`, `firewall_open_prometheus`, `firewall_open_node_exporter`, `firewall_open_grafana`, `firewall_extra_tcp_ports`, `firewall_extra_udp_ports` — Pengaturan port firewall terpusat.
+
 ### Ringkasan `Ansible/inventory.ini.example`
 Template inventory menyediakan struktur grup berikut:
 - `[debian]` dan `[redhat]` — Contoh pengelompokan host berdasarkan family OS.
 - `[linux:children]` — Grup induk yang menggabungkan `debian` dan `redhat`.
 - `[linux:vars]` — Variabel koneksi bersama (`ansible_user` dan `ansible_ssh_private_key_file`).
-- `[monitoring]` *(opsional, dalam komentar)* — Menentukan host khusus untuk **Stage 13 (Prometheus)** dan **Stage 14 (Grafana)**. Jika grup `[monitoring]` tidak didefinisikan atau dikosongkan, `site.yml` akan memasang Prometheus dan Grafana pada seluruh host yang ditargetkan.
+- `[monitoring]` *(opsional, dalam komentar)* — Menentukan host khusus untuk **Stage 18 (Prometheus Server)** dan **Stage 19 (Grafana)**. **Stage 17 (Node Exporter)** tetap dipasang pada seluruh host agar seluruh armada server dapat dipantau. Jika grup `[monitoring]` tidak didefinisikan atau dikosongkan, `site.yml` akan memasang Prometheus dan Grafana pada seluruh host yang ditargetkan.
 
 ---
 
-## Struktur Ansible
+## Struktur Modular Ansible (1 Playbook = 1 Perintah)
 
-Secara standar (*Separation of Concerns*), playbook **dipisah berdasarkan siklus hidupnya** namun tetap dapat dijalankan sekaligus melalui **master playbook (`site.yml`)**:
+Setiap playbook didesain sebagai **1 kesatuan perintah utuh** tanpa tugas ganda maupun duplikasi aksi lintas file, dan dapat dijalankan **mandiri** maupun berurutan melalui **master playbook (`site.yml`)**:
 
 ```text
 Ansible/
-├── ansible.cfg                         # Konfigurasi global + output YAML & timer di terminal
-├── inventory.ini.example               # Contoh daftar host & kredensial SSH
-├── site.yml                            # Master playbook (menjalankan Stage 1 s.d. Stage 16 berurutan)
+├── ansible.cfg                           # Konfigurasi global + output YAML & timer
+├── inventory.ini.example                 # Contoh daftar host & kredensial SSH
+├── group_vars/
+│   └── all.yml                           # Variabel default bersama (single source of truth)
+├── site.yml                              # Master playbook (orkestrasi Stage 1 s.d. Stage 25)
 └── playbooks/
-    ├── 01-update-linux.yml             # Stage 1: Update paket seluruh family induk Linux
-    ├── 02-system-hardening.yml         # Stage 2: Timezone WIB, user nafi + sudo, & CIS SSH hardening (port 20022)
-    ├── 03-fail2ban.yml                 # Stage 3: Instalasi & konfigurasi Fail2ban untuk port krusial
-    ├── 04-unattended-upgrades.yml      # Stage 4: Auto-update keamanan (Unattended Upgrades)
-    ├── 05-install-monitoring-tools.yml # Stage 5: Instalasi tools monitoring (htop, btop, duf, dll.)
-    ├── 06-firewall.yml                 # Stage 6: Host firewall default-deny (ufw / firewalld / nftables)
-    ├── 07-ntp-chrony.yml               # Stage 7: Sinkronisasi waktu NTP menggunakan Chrony
-    ├── 08-kernel-sysctl.yml            # Stage 8: Kernel & network hardening (sysctl & TCP BBR)
-    ├── 09-swap-memory.yml              # Stage 9: Swapfile darurat 2 GB & VM memory tuning
-    ├── 10-log-limits.yml               # Stage 10: Batas ukuran log systemd-journald & logrotate
-    ├── 11-hostname-ulimit.yml          # Stage 11: Hostname opsional & batas open files (nofile 65535)
-    ├── 12-qemu-guest-agent.yml         # Stage 12: Instalasi & aktivasi QEMU Guest Agent (VM KVM/QEMU)
-    ├── 13-prometheus.yml               # Stage 13: Instalasi & konfigurasi Prometheus 3.x + Node Exporter
-    ├── 14-grafana.yml                  # Stage 14: Instalasi & konfigurasi Grafana OSS + datasource Prometheus
-    ├── 15-auditd.yml                   # Stage 15: Audit log sistem (auditd) & CIS baseline rules
-    └── 16-mac-security.yml             # Stage 16: Mandatory Access Control (SELinux / AppArmor)
+    ├── 01-update-linux.yml               # Stage 1:  Update paket seluruh family induk Linux
+    ├── 02-epel-repo.yml                  # Stage 2:  Aktifkan EPEL & CRB/PowerTools (RedHat non-Fedora)
+    ├── 03-unattended-upgrades.yml        # Stage 3:  Auto-update keamanan (Unattended Upgrades)
+    ├── 04-set-timezone.yml               # Stage 4:  Atur zona waktu sistem ke WIB (Asia/Jakarta)
+    ├── 05-ntp-chrony.yml                 # Stage 5:  Sinkronisasi waktu NTP menggunakan Chrony
+    ├── 06-set-hostname.yml               # Stage 6:  Atur OS hostname & /etc/hosts (+ guard cloud-init)
+    ├── 07-create-sudo-user.yml           # Stage 7:  Buat user utama (nafi) + sudo/wheel + SSH key
+    ├── 08-install-monitoring-tools.yml   # Stage 8:  Instal 7 CLI tools + konfigurasi daemon sysstat
+    ├── 09-kernel-bbr.yml                 # Stage 9:  Aktifkan modul kernel tcp_bbr & congestion control BBR
+    ├── 10-kernel-sysctl-hardening.yml    # Stage 10: Hardening kernel & network stack (sysctl)
+    ├── 11-swapfile.yml                   # Stage 11: Buat & aktifkan emergency /swapfile + /etc/fstab
+    ├── 12-vm-memory-sysctl.yml           # Stage 12: Tuning VM memory (swappiness & vfs_cache_pressure)
+    ├── 13-journald-limits.yml            # Stage 13: Batas ukuran & retensi systemd-journald
+    ├── 14-logrotate.yml                  # Stage 14: Instalasi & konfigurasi logrotate + kompresi
+    ├── 15-ulimit-nofile.yml              # Stage 15: Batas open files (PAM, systemd, OpenRC, fs.file-max)
+    ├── 16-qemu-guest-agent.yml           # Stage 16: Instalasi & aktivasi QEMU Guest Agent (VM KVM/QEMU)
+    ├── 17-node-exporter.yml              # Stage 17: Instalasi & aktivasi Prometheus Node Exporter
+    ├── 18-prometheus.yml                 # Stage 18: Instalasi & konfigurasi Prometheus Server 3.x
+    ├── 19-grafana.yml                    # Stage 19: Instalasi & konfigurasi Grafana OSS + datasource
+    ├── 20-auditd.yml                     # Stage 20: Audit log sistem (auditd) & CIS baseline rules
+    ├── 21-mac-security.yml               # Stage 21: Mandatory Access Control (SELinux & ssh_port_t / AppArmor)
+    ├── 22-firewall.yml                   # Stage 22: Host firewall terpusat default-deny (ufw/firewalld/nftables)
+    ├── 23-fail2ban.yml                   # Stage 23: Instalasi & konfigurasi Fail2ban (banaction adaptif)
+    ├── 24-lock-unauthorized-users.yml    # Stage 24: Kunci root & user non-whitelist (dengan guard sesi aktif)
+    └── 25-ssh-hardening.yml              # Stage 25: CIS SSH hardening & migrasi port aman (22 -> 20022)
 ```
 
 ---
 
 ## 6 Family Induk Linux yang Didukung
 
-Playbook lintas repositori ini mendeteksi `ansible_os_family` secara otomatis dan mendukung seluruh 6 family induk utama Linux:
+Seluruh playbook mendeteksi `ansible_os_family` dan `ansible_service_mgr` (`systemd` vs `OpenRC`) secara otomatis untuk 6 family induk utama Linux:
 
 | No | OS Family (`ansible_os_family`) | Contoh Distribusi | Package Manager |
 | :--- | :--- | :--- | :--- |
 | 1 | **Debian** | Debian, Ubuntu, Linux Mint, Kali, Pop!_OS | `apt` |
-| 2 | **RedHat** | RHEL, Rocky Linux, AlmaLinux, CentOS, Fedora, Oracle Linux | `dnf` / `yum` |
+| 2 | **RedHat** | RHEL, Rocky Linux, AlmaLinux, CentOS, Fedora, Oracle Linux | `dnf` / `dnf5` / `yum` |
 | 3 | **Suse** | SLES, openSUSE Leap, openSUSE Tumbleweed | `zypper` |
 | 4 | **Archlinux** | Arch Linux, Manjaro, EndeavourOS | `pacman` |
 | 5 | **Alpine** | Alpine Linux | `apk` |
@@ -104,141 +125,119 @@ Playbook lintas repositori ini mendeteksi `ansible_os_family` secara otomatis da
 
 ---
 
-## Fitur Utama & Variabel Penting Playbook
+## Rincian Fitur & Variabel Penting per Playbook
 
 ### 1. `playbooks/01-update-linux.yml`
-- Validasi OS family sebelum eksekusi.
-- Update & upgrade paket sesuai masing-masing family induk.
-- Deteksi kebutuhan reboot secara otomatis (`/var/run/reboot-required`, `needs-restarting -r`, `zypper needs-rebooting`, dll.).
-- **Variabel penting:**
-  - `apt_upgrade_type: "safe"` (pilihan untuk Debian/Ubuntu: `safe` | `full` | `dist` | `yes`).
-  - `auto_reboot: false` (aktifkan dengan `-e "auto_reboot=true"`).
-  - `reboot_timeout: 300`.
+- Validasi OS family, update & upgrade seluruh paket lintas 6 family Linux.
+- Pada RedHat, memastikan helper `dnf-utils`/`yum-utils` tersedia agar `needs-restarting -r` akurat; pada Alpine/Gentoo mendeteksi perubahan direktori modul kernel di `/lib/modules/<kernel>`.
+- **Variabel:** `apt_upgrade_type: "safe"`, `auto_reboot: false`, `reboot_timeout: 300`.
 
-### 2. `playbooks/02-system-hardening.yml`
-- **Timezone:** Mengatur zona waktu sistem ke **WIB (`Asia/Jakarta`)**.
-- **User & Sudo:** Membuat user `nafi`, mengatur password, dan memasukkannya ke grup `sudo` (Debian) atau `wheel` (RedHat/SUSE/Arch/Alpine/Gentoo).
-- **Whitelist Login & Lock User Lain:** Mengunci akses login `root` dan semua user interaktif lain **kecuali** yang ada di daftar:
-  `[nafi, siadmin, hiadmin, diadmin, niadmin, meadmin]`
-  *(User selain `nafi` pada daftar tersebut hanya menjadi pengecualian: tidak dibuat jika tidak ada, dan tidak dihapus/dikunci jika sudah ada).*
-- **SSH Key-First / Fallback Password, CIS Hardening & Migrasi Port `20022`:**
-  - `PubkeyAuthentication yes` -> Jika login terdeteksi menggunakan SSH key yang valid, **langsung masuk tanpa diminta password**.
-  - `PasswordAuthentication yes` -> Jika tidak menggunakan SSH key, **wajib memasukkan password**.
-  - **Parameter Tambahan CIS:** `MaxAuthTries 3`, `LoginGraceTime 30`, `ClientAliveInterval 300`, `ClientAliveCountMax 2`, `X11Forwarding no`, `AllowAgentForwarding no`, `MaxSessions 10`, dan `AllowTcpForwarding yes` (agar SSH Tunnel / VS Code Remote tetap bisa dipakai).
-  - **Migrasi Port 2 Tahap Aman (`22` -> `20022`)**:
-    1. Membuka port `20022` (termasuk SELinux `semanage` & `firewalld`/`ufw` jika aktif), restart SSH, lalu mengetes port `20022` dapat diakses (`[SSH PORT TEST 1]`).
-    2. Mengalihkan koneksi Ansible ke `20022`, menghapus semua konfigurasi `Port 22` di `sshd_config` & `sshd_config.d/*.conf`, restart SSH, lalu mengetes port `22` **tidak dapat diakses** (`[SSH PORT TEST 2]`).
-  - Validasi otomatis dengan `sshd -t` sebelum setiap restart SSH agar mencegah *lockout*. *(Untuk eksekusi ulang berikutnya, set `ansible_port=20022` di `inventory.ini`).*
-- **Variabel penting:**
-  - `primary_user_password` — **Wajib diisi** saat eksekusi melalui `-e "primary_user_password=..."` atau Ansible Vault (playbook menjalankan validasi `assert` agar password tidak pernah di-hardcode di repositori).
-  - `primary_user_ssh_pubkey: ""` (opsional, untuk langsung menanam SSH public key bagi `primary_user`).
-  - `target_timezone: "Asia/Jakarta"`, `primary_user: "nafi"`, `allowed_login_users`.
-  - `ssh_target_port: 20022`, `ssh_max_auth_tries: 3`, `ssh_login_grace_time: 30`, `ssh_client_alive_interval: 300`, `ssh_client_alive_count_max: 2`, `ssh_allow_tcp_forwarding: "yes"`, `ssh_password_authentication: "yes"`.
+### 2. `playbooks/02-epel-repo.yml`
+- Khusus family RedHat (selain Fedora): menginstal `epel-release` dan mengaktifkan repo `crb`/`powertools` bila tersedia.
+- Dijalankan terpusat agar tidak ada duplikasi instalasi EPEL di playbook lain.
+- **Variabel:** `epel_enable_crb: true`.
 
-### 3. `playbooks/03-fail2ban.yml`
-- Menginstal **Fail2ban** di seluruh family Linux (termasuk `epel-release` otomatis untuk RHEL/Rocky/AlmaLinux serta `python3-systemd` pada Debian untuk dukungan backend `journald`).
-- Mengaktifkan jail untuk **SSH port `20022`** (`[sshd]`), **penyerang berulang (`[recidive]`)**, serta otomatis mengaktifkan jail **Nginx/Apache (`80, 443`)** jika log web server terdeteksi di host.
-- Self-test otomatis via `fail2ban-client status` & `fail2ban-client status sshd` (`[FAIL2BAN REPORT]`).
-- **Variabel penting:** `fail2ban_ssh_port: 20022`, `fail2ban_bantime: "1h"`, `fail2ban_findtime: "10m"`, `fail2ban_maxretry: 5`, `fail2ban_ignoreip: "127.0.0.1/8 ::1"`.
+### 3. `playbooks/03-unattended-upgrades.yml`
+- Mengaktifkan pembaruan keamanan otomatis: `unattended-upgrades` + `apt-daily*.timer` (Debian), `dnf-automatic` / `dnf5-automatic` / `yum-cron` (RedHat), timer `zypper patch --category security` (SUSE), dan `/etc/periodic/daily/infra-kit-security-update` + `crond` (Alpine).
+- Memverifikasi status aktif timer/service/cron dengan `assert` pada seluruh OS yang mendukung.
+- **Variabel:** `auto_reboot_on_security_update: false`, `auto_reboot_time: "03:00"`.
 
-### 4. `playbooks/04-unattended-upgrades.yml`
-- Mengaktifkan **auto-update keamanan otomatis** sesuai family OS:
-  - **Debian/Ubuntu:** `unattended-upgrades` (`/etc/apt/apt.conf.d/20auto-upgrades` & `51infra-kit-unattended-upgrades`).
-  - **RedHat (`dnf`/`yum`):** `dnf-automatic` (`upgrade_type = security`, `dnf-automatic.timer`) atau `yum-cron`.
-  - **SUSE:** `systemd` timer harian untuk `zypper patch --category security`.
-  - **Alpine:** `crond` harian di `/etc/periodic/daily/infra-kit-security-update`.
-- Self-test otomatis dan ringkasan `[UNATTENDED-UPGRADES]` di terminal.
-- **Variabel penting:** `auto_reboot_on_security_update: false`, `auto_reboot_time: "03:00"`.
+### 4. `playbooks/04-set-timezone.yml`
+- Menginstal `tzdata`, memvalidasi `/usr/share/zoneinfo/<target_timezone>`, dan mengatur zona waktu ke **WIB (`Asia/Jakarta`)** secara idempoten (mengubah hanya jika belum sesuai).
+- **Variabel:** `target_timezone: "Asia/Jakarta"` (di `group_vars/all.yml`).
 
-### 5. `playbooks/05-install-monitoring-tools.yml`
-- Menginstal paket monitoring & diagnostik di seluruh **6 family induk Linux** (otomatis memasang `epel-release` pada RedHat/Rocky/AlmaLinux serta mengaktifkan `sysstat`/`sar` collector).
-- Self-test binary tiap tool dan ringkasan `[TOOLS REPORT]` di terminal.
-- **Variabel penting:** `monitoring_tools` (default: `htop`, `ncdu`, `btop`, `iotop`, `nethogs`, `duf`, `sysstat`).
+### 5. `playbooks/05-ntp-chrony.yml`
+- Menghentikan/menonaktifkan NTP daemon yang berpotensi bentrok (`systemd-timesyncd`, `ntpd`), memasang `chrony` (+ `chrony-openrc` di Alpine), menjaga kepemilikan `/var/lib/chrony` (`_chrony`/`chrony`), dan mengonfigurasi pool NTP Indonesia (`0..3.id.pool.ntp.org`) dengan fallback `time.cloudflare.com` & `time.google.com`.
+- **Variabel:** `ntp_pools`, `ntp_fallback_servers`.
 
-### 6. `playbooks/06-firewall.yml`
-- Mengaktifkan **host firewall *default-deny*** (*deny incoming*, *allow outgoing*) lintas 6 family Linux:
-  - **Debian & Archlinux:** `ufw` (menghapus aturan legacy port `22`/OpenSSH otomatis).
-  - **RedHat & SUSE:** `firewalld` (menghapus service `ssh` dan port `22/tcp` otomatis).
-  - **Alpine & Gentoo:** `nftables` dengan tabel khusus `inet infra_kit_filter` (tanpa `flush ruleset` agar chain Docker tetap aman).
-- Self-test status firewall aktif dan ringkasan `[FIREWALL REPORT]` di terminal.
-- **Variabel penting:** `firewall_ssh_port: 20022`, `firewall_allowed_tcp_ports: [20022, 80, 443]`, `firewall_allowed_udp_ports: [443]`.
+### 6. `playbooks/06-set-hostname.yml`
+- Mengatur OS hostname (`hostnamectl` / `/etc/hostname`), menambahkan proteksi `/etc/cloud/cloud.cfg.d/99-infra-kit-preserve-hostname.cfg` agar tidak di-reset `cloud-init` saat reboot, serta memperbarui entri `127.0.1.1` di `/etc/hosts`.
+- Saat dijalankan langsung secara mandiri, aktif secara default (`manage_hostname: true`); saat dipanggil melalui `site.yml`, dikontrol oleh `site_manage_hostname: false` (ubah dengan `-e "site_manage_hostname=true"`).
+- **Variabel:** `manage_hostname`, `target_hostname: "{{ inventory_hostname }}"`.
 
-### 7. `playbooks/07-ntp-chrony.yml`
-- Menginstal dan mengaktifkan **Chrony** di seluruh **6 family induk Linux**.
-- Menggunakan **NTP Pool Indonesia** (`0..3.id.pool.ntp.org iburst`) dengan fallback `time.cloudflare.com` dan `time.google.com`.
-- Self-test via `chronyc tracking` & `chronyc sources` serta ringkasan `[NTP REPORT]` di terminal.
-- **Variabel penting:** `ntp_pools`, `ntp_fallback_servers`.
+### 7. `playbooks/07-create-sudo-user.yml`
+- Memastikan `sudo` terpasang, menyiapkan grup `sudo` (Debian) atau `wheel` (non-Debian dengan validasi `visudo -cf`), membuat user `primary_user` (`nafi`), mengatur hash password SHA-512 secara idempoten, dan opsional menanam SSH public key (`primary_user_ssh_pubkey`).
+- Memverifikasi `id` dan `sudo -l -U` dalam self-test.
+- **Variabel wajib:** `primary_user_password` (pass via `-e` atau Ansible Vault); opsional `primary_user`, `primary_user_ssh_pubkey`.
 
-### 8. `playbooks/08-kernel-sysctl.yml`
-- Menerapkan hardening kernel & jaringan di `/etc/sysctl.d/99-infra-kit-hardening.conf`:
-  - **Siap Docker/VPN:** `net.ipv4.ip_forward = 1` dan IPv6 tetap aktif (`disable_ipv6 = 0`).
-  - **TCP BBR:** Mengaktifkan `net.core.default_qdisc = fq` & `net.ipv4.tcp_congestion_control = bbr` (dengan persistensi modul di `/etc/modules-load.d/infra-kit-bbr.conf` dan *graceful fallback* jika kernel tidak mendukung `tcp_bbr`).
-  - **Proteksi Kernel & Jaringan:** `tcp_syncookies = 1`, `rp_filter = 1`, menonaktifkan ICMP redirect & source routing, `randomize_va_space = 2`, `kptr_restrict = 2`, `dmesg_restrict = 1`, `protected_hardlinks/symlinks = 1`, `suid_dumpable = 0`, dan `fs.file-max = 2097152`.
-- Self-test parameter aktif via `sysctl` + `assert` dan ringkasan `[SYSCTL REPORT]` di terminal.
-- **Variabel penting:** `sysctl_enable_ip_forward: 1`, `sysctl_disable_ipv6: 0`, `sysctl_enable_bbr: true`.
+### 8. `playbooks/08-install-monitoring-tools.yml`
+- Satu kesatuan instalasi **7 CLI diagnostic tools** (`htop`, `ncdu`, `iotop`, `nethogs`, `sysstat`, serta `btop` dan `duf`) lengkap dengan konfigurasi kolektor daemon **`sysstat` (`sar`)** di `/etc/default/sysstat` (Debian), `sysstat`/`sysstat-collect.timer` (systemd), maupun `/etc/periodic/15min/sysstat` & `daily/sysstat` + `crond` (Alpine).
+- Pada RedHat (non-Fedora), memverifikasi prasyarat EPEL sudah aktif (`02-epel-repo.yml`).
+- Menggunakan mapping paket Gentoo yang eksplisit dan memverifikasi biner inti serta eksekusi `sar 1 1` dengan `assert`.
+- **Variabel:** `monitoring_core_tools`, `monitoring_extra_tools`, `monitoring_tools_strict: false`.
 
-### 9. `playbooks/09-swap-memory.yml`
-- Membuat `/swapfile` darurat sebesar **2 GB (2048 MB)** **hanya jika** VPS belum memiliki swap aktif (aman untuk `ext4`, `xfs` via `dd`, dan `btrfs` via `mkswapfile`/NoCOW; otomatis dilewati pada container atau filesystem `zfs`).
-- Menambahkan entry permanen di `/etc/fstab` serta mengatur tuning memori di `/etc/sysctl.d/98-infra-kit-memory.conf` (`vm.swappiness = 10` dan `vm.vfs_cache_pressure = 50`).
-- Self-test via `swapon --show`, `free -h`, `sysctl` + `assert` dan ringkasan `[SWAP & MEMORY REPORT]` di terminal.
-- **Variabel penting:** `swap_file_path: "/swapfile"`, `swap_file_size_mb: 2048`, `vm_swappiness: 10`, `vm_vfs_cache_pressure: 50`.
+### 9. `playbooks/09-kernel-bbr.yml`
+- Memuat modul kernel `tcp_bbr`, menyimpannya ke `/etc/modules-load.d/infra-kit-bbr.conf`, dan mengaktifkan `net.core.default_qdisc = fq` serta `net.ipv4.tcp_congestion_control = bbr` pada `/etc/sysctl.d/97-infra-kit-bbr.conf` (aman dilewati pada container atau kernel tanpa dukungan BBR).
+- **Variabel:** `sysctl_enable_bbr: true`.
 
-### 10. `playbooks/10-log-limits.yml`
-- Membatasi ukuran & retensi log `systemd-journald` di `/etc/systemd/journald.conf.d/99-infra-kit-limits.conf` (**`SystemMaxUse=500M`**, **`MaxRetentionSec=1month`**, **`Compress=yes`**), lalu langsung menjalankan `journalctl --vacuum-size=500M --vacuum-time=30d`.
-- Menginstal `logrotate` lintas **6 family induk Linux**, mengaktifkan `compress` di `/etc/logrotate.conf`, serta menyalakan `logrotate.timer` (systemd) atau `crond` (Alpine).
-- Self-test status `systemd-journald`, `journalctl --disk-usage`, dan `logrotate --version` dengan ringkasan `[LOG LIMITS REPORT]` di terminal.
-- **Variabel penting:** `journald_system_max_use: "500M"`, `journald_runtime_max_use: "100M"`, `journald_system_max_file_size: "50M"`, `journald_max_retention_sec: "1month"`, `journald_compress: "yes"`.
+### 10. `playbooks/10-kernel-sysctl-hardening.yml`
+- Menerapkan hardening kernel & network stack pada `/etc/sysctl.d/99-infra-kit-hardening.conf`: `ip_forward = 1`, `tcp_syncookies = 1`, `rp_filter = 1`, menonaktifkan ICMP redirect & source routing, `randomize_va_space = 2`, `kptr_restrict = 2`, `dmesg_restrict = 1`, `protected_hardlinks/symlinks = 1`, dan `suid_dumpable = 0` (mendeteksi container & mengaktifkan service `sysctl` OpenRC).
+- **Variabel:** `sysctl_enable_ip_forward: 1`, `sysctl_disable_ipv6: 0`.
 
-### 11. `playbooks/11-hostname-ulimit.yml`
-- **Hostname (Opsional):** Secara default **tidak mengubah hostname bawaan VPS** (`manage_hostname: false`). Jika ingin menyamakan hostname OS dengan `inventory_hostname` dan memperbarui `/etc/hosts`, jalankan dengan `-e "manage_hostname=true"`. Validasi mencegah `target_hostname` berupa IP mentah.
-- **Open Files (`ulimit` / `nofile`):** Mengatur batas **`65535`** (soft & hard) di PAM (`/etc/security/limits.d/99-infra-kit-nofile.conf`), `systemd` (`DefaultLimitNOFILE=65535:65535` + `daemon-reexec`), dan Alpine OpenRC (`/etc/rc.conf` `rc_ulimit`).
-- Self-test hostname, drop-in PAM, dan `DefaultLimitNOFILE` systemd dengan ringkasan `[HOSTNAME & ULIMIT REPORT]` di terminal.
-- **Variabel penting:** `manage_hostname: false`, `target_hostname: "{{ inventory_hostname }}"`, `ulimit_nofile_soft: 65535`, `ulimit_nofile_hard: 65535`.
+### 11. `playbooks/11-swapfile.yml`
+- Mengecek `/proc/swaps` (kompatibel penuh dengan glibc & BusyBox Alpine) dan hanya membuat `/swapfile` (`2048 MB`, aman untuk `ext4`/`xfs`/`btrfs` NoCOW, otomatis melewati container/ZFS) apabila belum ada swap aktif, membersihkan sisa file swap tak valid bila ada, lalu menyimpannya ke `/etc/fstab`.
+- **Variabel:** `swap_file_path: "/swapfile"`, `swap_file_size_mb: 2048`.
 
-### 12. `playbooks/12-qemu-guest-agent.yml`
-- Mendeteksi otomatis apakah host berjalan sebagai VM **KVM/QEMU** (`ansible_virtualization_type` atau keberadaan channel `/dev/virtio-ports/org.qemu.guest_agent.0`).
-- Mendukung seluruh **6 family induk Linux** (`qemu-guest-agent` di Debian/RedHat/SUSE/Arch/Alpine dan `app-emulation/qemu-guest-agent` di Gentoo).
-- Menangani unit systemd bertipe `static` (udev-activated) di Debian/Ubuntu agar tidak gagal saat `enable`.
-- Self-test binary `qemu-ga --version`, status service, dan ringkasan `[QEMU-GA REPORT]` di terminal.
-- **Variabel penting:** `qemu_guest_agent_force_install: false` (aktifkan dengan `-e "qemu_guest_agent_force_install=true"` untuk persiapan golden image/template).
-- **Tag pada `site.yml`:** `qemu-guest-agent`.
+### 12. `playbooks/12-vm-memory-sysctl.yml`
+- Mengatur tuning memori kernel pada `/etc/sysctl.d/98-infra-kit-memory.conf` (`vm.swappiness = 10`, `vm.vfs_cache_pressure = 50`) secara idempoten dengan deteksi container guest.
+- **Variabel:** `vm_swappiness: 10`, `vm_vfs_cache_pressure: 50`.
 
-### 13. `playbooks/13-prometheus.yml`
-- Memasang **Prometheus 3.13 LTS** (`3.13.7`) dan opsional **Node Exporter** (`1.13.1`) dari rilis binary resmi GitHub sehingga seragam di seluruh **6 family induk Linux** (`x86_64`/`aarch64`/`armv7l`), mendukung **systemd** (dengan sandboxing `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=true`) dan **OpenRC**.
-- Tidak merujuk `consoles/`/`console_libraries/` maupun flag `--web.console.*` karena telah dihapus di Prometheus 3.x.
-- Validasi konfigurasi otomatis menggunakan `promtool check config /etc/prometheus/prometheus.yml`.
-- **Default aman:** bind ke `127.0.0.1` (`9090` & `9100`) dan tidak mengubah aturan firewall. Override dengan `-e "prometheus_bind_host=0.0.0.0 prometheus_open_firewall=true"` (atau `node_exporter_bind_host` / `node_exporter_open_firewall`) bila perlu akses langsung.
-- Self-test endpoint `/-/ready`, `/api/v1/targets`, dan `/metrics` Node Exporter serta ringkasan `[PROMETHEUS REPORT]` di terminal.
-- **Variabel penting:** `target_hosts`, `prometheus_version: "3.13.7"`, `node_exporter_version: "1.13.1"`, `prometheus_install_node_exporter: true`, `prometheus_bind_host: "127.0.0.1"`, `prometheus_port: 9090`, `node_exporter_bind_host: "127.0.0.1"`, `node_exporter_port: 9100`, `prometheus_retention_time: "30d"`, `prometheus_scrape_interval: "15s"`, `prometheus_evaluation_interval: "15s"`, `prometheus_node_exporter_targets: ["127.0.0.1:9100"]`, `prometheus_open_firewall: false`, `node_exporter_open_firewall: false`.
-- **Tag pada `site.yml`:** `monitoring`, `prometheus`.
+### 13. `playbooks/13-journald-limits.yml`
+- Membatasi kapasitas & retensi log `systemd-journald` di `/etc/systemd/journald.conf.d/99-infra-kit-limits.conf` (`SystemMaxUse=500M`, `MaxRetentionSec=1month`, `Compress=yes`) dan menjalankan `journalctl --vacuum-*` (otomatis dilewati dengan rapi pada sistem non-systemd).
+- **Variabel:** `journald_system_max_use: "500M"`, `journald_runtime_max_use: "100M"`, `journald_system_max_file_size: "50M"`, `journald_max_retention_sec: "1month"`, `journald_compress: "yes"`.
 
-### 14. `playbooks/14-grafana.yml`
-- Memasang **Grafana OSS** (`grafana`) di seluruh **6 family induk Linux**:
-  - **Debian/Ubuntu:** repo resmi `https://apt.grafana.com` dengan GPG key di `/etc/apt/keyrings/grafana.gpg`.
-  - **RedHat/SUSE:** repo resmi `https://rpm.grafana.com` dengan GPG key resmi.
-  - **Archlinux / Alpine / Gentoo:** paket repositori native (`grafana` / `www-apps/grafana-bin`).
-- Melakukan hardening `grafana.ini` (`allow_sign_up = false`, `disable_gravatar = true`, analytics nonaktif) dan auto-provisioning datasource **Prometheus** (`http://127.0.0.1:9090`) di `/etc/grafana/provisioning/datasources/infra-kit-prometheus.yml`.
-- **Default aman:** bind ke `127.0.0.1:3000` dan tidak mengubah aturan firewall.
-- Self-test endpoint `/api/health` (verifikasi HTTP 200 & `database: ok`) dan file datasource, lalu menampilkan `[GRAFANA REPORT]` di terminal.
-- **Variabel penting:** `target_hosts`, `grafana_edition: "grafana"`, `grafana_http_addr: "127.0.0.1"`, `grafana_http_port: 3000`, `grafana_domain`, `grafana_admin_user: "admin"`, `grafana_admin_password: ""` (opsional, diproteksi `no_log`; jika kosong memakai default `admin` hingga diganti saat login pertama), `grafana_allow_sign_up: false`, `grafana_disable_gravatar: true`, `grafana_provision_prometheus: true`, `grafana_prometheus_url: "http://127.0.0.1:9090"`, `grafana_open_firewall: false`.
-- **Tag pada `site.yml`:** `monitoring`, `grafana`.
+### 14. `playbooks/14-logrotate.yml`
+- Menginstal `logrotate` lintas 6 family OS, mengaktifkan `compress` pada `/etc/logrotate.conf`, mengaktifkan `logrotate.timer` (atau `cron`/`crond` bila timer tidak tersedia), dan memvalidasi sintaks melalui `logrotate -d /etc/logrotate.conf`.
 
-### 15. `playbooks/15-auditd.yml`
-- Menginstal **Auditd** (`auditd` / `audit` / `sys-process/audit`) di seluruh **6 family induk Linux**.
-- Mengatur batas ukuran log pada `/etc/audit/auditd.conf` (**`max_log_file = 50` MB**, **`num_logs = 5`**, **`max_log_file_action = ROTATE`**, serta `SUSPEND` saat disk penuh agar server tidak halt).
-- Menerapkan **CIS Baseline Audit Rules** di `/etc/audit/rules.d/99-infra-kit-cis.rules` (memantau perubahan `/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/etc/ssh/sshd_config`, `/etc/localtime`, log login/logout `wtmp`/`btmp`/`lastlog`, pemuatan modul kernel `insmod`/`rmmod`/`modprobe`, dan eksekusi `sudo`/`su`), lalu memuat rule via `augenrules --load`.
-- Self-test via `auditctl -s`, `auditctl -l`, dan status service, lalu menampilkan `[AUDITD REPORT]` di terminal.
-- **Variabel penting:** `auditd_max_log_file_mb: 50`, `auditd_num_logs: 5`, `auditd_max_log_file_action: "ROTATE"`, `auditd_space_left_action: "SYSLOG"`, `auditd_admin_space_left_action: "SUSPEND"`, `auditd_disk_full_action: "SUSPEND"`, `auditd_disk_error_action: "SUSPEND"`.
-- **Tag pada `site.yml`:** `security`, `auditd`.
+### 15. `playbooks/15-ulimit-nofile.yml`
+- Mengatur batas open files (`65535`) pada PAM (`/etc/security/limits.d/99-infra-kit-nofile.conf`), `systemd` (`DefaultLimitNOFILE`, menjaga agar tidak menurunkan hard limit bawaan bila sudah lebih tinggi), OpenRC (`/etc/rc.conf` `rc_ulimit`), serta `fs.file-max` (`2097152`) di `/etc/sysctl.d/96-infra-kit-filemax.conf`.
+- **Variabel:** `ulimit_nofile_soft: 65535`, `ulimit_nofile_hard: 65535`, `sysctl_fs_file_max: 2097152`.
 
-### 16. `playbooks/16-mac-security.yml`
-- Menegakkan **Mandatory Access Control (MAC)**:
-  - **RedHat Family (SELinux):** Mengatur `SELINUX=enforcing` (`targeted`) di `/etc/selinux/config` dan memastikan port SSH `20022` berlabel `ssh_port_t`. Jika mode runtime sebelumnya `Permissive`, langsung mengaktifkan `Enforcing` via `setenforce 1`; jika sebelumnya `Disabled`, **tidak memaksa reboot** (aktif pada reboot terjadwal berikutnya).
-  - **Debian & SUSE Families (AppArmor):** Menginstal `apparmor` & `apparmor-utils`, mengaktifkan service `apparmor` bila modul kernel tersedia, dan memverifikasi profil via `aa-status`.
-  - **Archlinux / Alpine / Gentoo:** Memeriksa status kernel LSM (`/sys/kernel/security/lsm`) secara non-destruktif.
-- Self-test status enforcement dan ringkasan `[MAC REPORT]` di terminal.
-- **Variabel penting:** `mac_selinux_mode: "enforcing"`, `mac_selinux_policy: "targeted"`, `mac_ssh_port: 20022`, `mac_apparmor_enforce_profiles: []`.
-- **Tag pada `site.yml`:** `security`, `mac`.
+### 16. `playbooks/16-qemu-guest-agent.yml`
+- Mendeteksi VM **KVM/QEMU** & channel `/dev/virtio-ports/org.qemu.guest_agent.0`, memasang `qemu-guest-agent` (+ `qemu-guest-agent-openrc` di Alpine), serta menangani unit systemd bertipe `static`.
+- **Variabel:** `qemu_guest_agent_force_install: false`.
+
+### 17. `playbooks/17-node-exporter.yml`
+- Memasang **Prometheus Node Exporter** (`1.13.1`) pada **semua host target** dengan akun sistem terdedikasi `node_exporter`, systemd sandboxing / OpenRC init script, tanpa menyentuh aturan firewall.
+- **Variabel:** `node_exporter_version: "1.13.1"`, `node_exporter_bind_host: "127.0.0.1"`, `node_exporter_port: 9100`.
+
+### 18. `playbooks/18-prometheus.yml`
+- Memasang **Prometheus 3.13 LTS** (`3.13.7`) + `promtool`, validasi `/etc/prometheus/prometheus.yml` (`promtool check config`), systemd sandboxing / OpenRC init script, tanpa memasang Node Exporter dan tanpa menyentuh aturan firewall.
+- **Variabel:** `target_hosts`, `prometheus_version: "3.13.7"`, `prometheus_bind_host: "127.0.0.1"`, `prometheus_port: 9090`, `prometheus_retention_time: "30d"`, `prometheus_scrape_interval: "15s"`, `prometheus_evaluation_interval: "15s"`, `prometheus_node_exporter_targets`.
+
+### 19. `playbooks/19-grafana.yml`
+- Memasang **Grafana OSS** dari repositori resmi terverifikasi GPG / paket native (termasuk nama service `grafana` di OpenRC Gentoo/Alpine dan `grafana-server` di systemd), hardening `grafana.ini`, sinkronisasi password admin (`reset-admin-password`) bila DB sudah ada dan `grafana_admin_password` diisi, serta auto-provisioning datasource Prometheus tanpa menyentuh firewall.
+- **Variabel:** `target_hosts`, `grafana_edition: "grafana"`, `grafana_http_addr: "127.0.0.1"`, `grafana_http_port: 3000`, `grafana_domain`, `grafana_admin_user: "admin"`, `grafana_admin_password: ""`, `grafana_allow_sign_up: false`, `grafana_disable_gravatar: true`, `grafana_provision_prometheus: true`, `grafana_prometheus_url`.
+
+### 20. `playbooks/20-auditd.yml`
+- Memasang **Auditd** (+ `audit-openrc` di Alpine dan `USE_AUGENRULES="yes"` di Gentoo OpenRC), mengatur rotasi log (`50 MB x 5`), dan membangun rule CIS (`/etc/audit/rules.d/99-infra-kit-cis.rules`) secara dinamis hanya untuk path file/direktori yang ada agar `augenrules --load` selalu bersih tanpa error.
+- **Variabel:** `auditd_max_log_file_mb: 50`, `auditd_num_logs: 5`, `auditd_max_log_file_action: "ROTATE"`, `auditd_space_left_action: "SYSLOG"`, `auditd_admin_space_left_action: "SUSPEND"`, `auditd_disk_full_action: "SUSPEND"`, `auditd_disk_error_action: "SUSPEND"`.
+
+### 21. `playbooks/21-mac-security.yml`
+- Satu-satunya pengatur **Mandatory Access Control**:
+  - **RedHat (SELinux):** Memastikan mode `enforcing` (`targeted`), memberi label `ssh_port_t` untuk `ssh_target_port` (`20022`), serta menyiapkan `/.autorelabel` bila beralih dari `Disabled` agar reboot berikutnya aman.
+  - **Debian & SUSE (AppArmor):** Memasang & mengaktifkan `apparmor` beserta `aa-status`.
+  - **Arch / Alpine / Gentoo:** Memeriksa status `/sys/kernel/security/lsm`.
+- **Variabel:** `mac_selinux_mode: "enforcing"`, `mac_selinux_policy: "targeted"`, `ssh_target_port`, `mac_apparmor_enforce_profiles: []`.
+
+### 22. `playbooks/22-firewall.yml`
+- **Satu-satunya playbook pengatur host firewall** (*default-deny incoming*, *allow outgoing*) lintas 6 family OS (`ufw`, `firewalld`, dan `nftables` persisten termasuk `/etc/nftables.nft` Alpine serta `rc-service nftables save` Gentoo tanpa `flush ruleset`).
+- **Anti-Lockout:** Memeriksa apakah `sshd` saat ini masih listen di port `22`. Jika ya, port `22` dipertahankan sementara di samping `firewall_ssh_port` (`20022`); begitu SSH sudah bermigrasi dari port `22`, rule port `22` otomatis dihapus.
+- **Variabel (di `group_vars/all.yml`):** `firewall_ssh_port`, `firewall_enable_web_ports: false` (`80`/`443`), `firewall_open_prometheus: false` (`9090`), `firewall_open_node_exporter: false` (`9100`), `firewall_open_grafana: false` (`3000`), `firewall_extra_tcp_ports: []`, `firewall_extra_udp_ports: []`.
+
+### 23. `playbooks/23-fail2ban.yml`
+- Memverifikasi prasyarat EPEL pada RedHat, memasang `fail2ban` (+ `python3-systemd`/`python-systemd` lintas distro systemd, `fail2ban-openrc` + `alpine-sshd` + `/var/log/messages` di Alpine), serta memilih `banaction` adaptif sesuai firewall aktif (`firewallcmd-rich-rules`, `ufw`, `nftables-multiport`, atau `iptables-multiport`).
+- **Variabel:** `fail2ban_ssh_port` (default `ssh_target_port`), `fail2ban_bantime: "1h"`, `fail2ban_findtime: "10m"`, `fail2ban_maxretry: 5`, `fail2ban_ignoreip: "127.0.0.1/8 ::1"`.
+
+### 24. `playbooks/24-lock-unauthorized-users.yml`
+- Mengunci password `root` dan menonaktifkan login interaktif (`/sbin/nologin`) bagi akun di luar `allowed_login_users`.
+- **Guard Anti-Lockout:** Memastikan `primary_user` (`nafi`) sudah ada dengan akses `sudo`/`wheel`, dan secara default tidak menonaktifkan shell user non-root yang sedang dipakai sesi SSH Ansible saat ini (mis. `ubuntu` pada provisioning awal) agar pipeline tidak putus di tengah jalan; jalankan ulang setelah berpindah ke `ansible_user=nafi` atau set `-e "lock_active_ansible_user=true"` untuk menguncinya.
+- **Variabel:** `primary_user`, `allowed_login_users`, `lock_active_ansible_user: false`.
+
+### 25. `playbooks/25-ssh-hardening.yml`
+- **Preflight Aman (Bebas Duplikasi):** Memastikan `primary_user` ada, port `ssh_target_port` sudah berlabel `ssh_port_t` jika SELinux `Enforcing`, dan diizinkan oleh firewall jika firewall host aktif.
+- Menangani `ssh.socket` pada Ubuntu 24.04+ (menonaktifkan socket activation agar `Port` di `sshd_config` otoritatif) dan memastikan `/run/sshd` tersedia sebelum `sshd -t`.
+- **Migrasi 3 Tahap Aman (`22` → `20022`):** Membuka `20022` berdampingan dengan `22`, menguji koneksi Ansible nyata (`ping`) di port `20022`, menghapus seluruh konfigurasi `Port 22` (`sshd_config` & `sshd_config.d/*.conf`), memvalidasi `sshd -t` & `sshd -T` dengan CIS hardening (`PermitRootLogin no`, `AllowUsers`, `MaxAuthTries 3`, dll.), me-restart SSH, lalu memverifikasi `20022` aktif dan `22` tertutup.
 
 ---
 
@@ -253,47 +252,43 @@ cp inventory.ini.example inventory.ini
 
 ### Menjalankan Semua Tahap Sekaligus (`site.yml`)
 ```bash
-# Menggunakan extra-vars untuk password user utama pada Stage 2
+# Menggunakan extra-vars untuk password user utama pada Stage 7
 ansible-playbook site.yml -e "primary_user_password=<PASSWORD_KUAT>"
 
 # Atau menggunakan file terenkripsi Ansible Vault
 ansible-playbook site.yml -e @secrets.yml --ask-vault-pass
+
+# Contoh mengaktifkan web ports di firewall & sinkronisasi hostname sekaligus
+ansible-playbook site.yml -e "primary_user_password=<PASSWORD_KUAT> firewall_enable_web_ports=true site_manage_hostname=true"
 ```
 
-> **Catatan Pasca-Stage 2:** Setelah Stage 2 selesai, port SSH berubah dari `22` ke `20022` dan login `root` dikunci. Untuk eksekusi ulang berikutnya, atur `ansible_port=20022` dan `ansible_user=nafi` di `inventory.ini`.
+> **Catatan Pasca-Eksekusi Penuh:**
+> 1. Setelah Stage 25 selesai, port SSH berpindah dari `22` ke `20022` dan hanya user pada `allowed_login_users` (`nafi`, dll.) yang dapat login SSH. Perbarui `ansible_port=20022` dan `ansible_user=nafi` di `inventory.ini` untuk eksekusi ulang berikutnya.
+> 2. Bila saat eksekusi awal `22-firewall.yml` dijalankan sebelum SSH pindah dari port `22`, jalankan ulang `ansible-playbook playbooks/22-firewall.yml` (serta `playbooks/24-lock-unauthorized-users.yml` bila bootstrap awal menggunakan user non-root seperti `ubuntu`) dengan `ansible_port=20022` dan `ansible_user=nafi` untuk membersihkan sisa aturan port `22` dan mengunci akun bootstrap.
 
-### Menjalankan Secara Terpisah atau Berdasarkan Tag
+### Menjalankan Playbook Secara Mandiri atau Berdasarkan Tag
 ```bash
-# Hanya update OS (dengan dry-run terlebih dahulu jika perlu)
+# Contoh menjalankan satu perintah modular secara terpisah
 ansible-playbook playbooks/01-update-linux.yml --check
-ansible-playbook playbooks/01-update-linux.yml
+ansible-playbook playbooks/04-set-timezone.yml
+ansible-playbook playbooks/06-set-hostname.yml
+ansible-playbook playbooks/07-create-sudo-user.yml -e "primary_user_password=<PASSWORD_KUAT>"
+ansible-playbook playbooks/08-install-monitoring-tools.yml
+ansible-playbook playbooks/11-swapfile.yml
+ansible-playbook playbooks/15-ulimit-nofile.yml
 
-# Hanya konfigurasi timezone, user, dan SSH hardening
-ansible-playbook playbooks/02-system-hardening.yml -e "primary_user_password=<PASSWORD_KUAT>"
-
-# Sinkronkan hostname OS ke nama host di inventory (opsional, default nonaktif)
-ansible-playbook playbooks/11-hostname-ulimit.yml -e "manage_hostname=true"
-
-# Hanya QEMU Guest Agent (tambahkan -e qemu_guest_agent_force_install=true bila untuk template)
-ansible-playbook playbooks/12-qemu-guest-agent.yml
-ansible-playbook site.yml --tags qemu-guest-agent
-
-# Hanya Prometheus & Grafana (atau lewati monitoring)
-ansible-playbook playbooks/13-prometheus.yml
-ansible-playbook playbooks/14-grafana.yml
+# Menjalankan per grup tag melalui site.yml
 ansible-playbook site.yml --tags monitoring
-ansible-playbook site.yml --tags prometheus
-ansible-playbook site.yml --tags grafana
+ansible-playbook site.yml --tags node-exporter
+ansible-playbook site.yml --tags security
 ansible-playbook site.yml --skip-tags monitoring
 
-# Hanya Auditd dan Mandatory Access Control (SELinux / AppArmor)
-ansible-playbook playbooks/15-auditd.yml
-ansible-playbook playbooks/16-mac-security.yml
-ansible-playbook site.yml --tags security
+# Contoh membuka port web & Grafana di firewall terpusat
+ansible-playbook playbooks/22-firewall.yml -e "firewall_enable_web_ports=true firewall_open_grafana=true"
 ```
 
 ### Mengakses Prometheus & Grafana via SSH Port Forwarding
-Karena default kedua layanan hanya *bind* ke `127.0.0.1`, gunakan SSH tunnel dari mesin lokal:
+Karena default seluruh layanan observabilitas hanya *bind* ke `127.0.0.1`, gunakan SSH tunnel dari mesin lokal:
 
 ```bash
 ssh -p 20022 -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 nafi@<SERVER_IP>
@@ -304,26 +299,32 @@ Setelah tunnel aktif, buka:
 - **Prometheus:** `http://127.0.0.1:9090`
 
 ### Output & Self-Test Otomatis di Terminal
-`ansible.cfg` sudah mengaktifkan `stdout_callback = yaml` serta `profile_tasks` dan `timer`. Seluruh 16 playbook menjalankan **Self-Test (`assert` + `debug`)** di akhir eksekusi sehingga hasil verifikasi langsung terlihat di terminal:
-1. **`[UPDATE RESULT]`**: Hostname, OS & versi, kernel aktif, status update, dan status perlu reboot atau tidak.
-2. **`[HARDENING REPORT]`**:
-   - `Test 1`: Verifikasi `date +"%Z %z"` bernilai `WIB +0700`.
-   - `Test 2`: Verifikasi `id nafi` terdaftar di grup `sudo`/`wheel`.
-   - `Test 3`: Verifikasi konfigurasi aktif `sshd -T` (`port 20022`, tidak ada `port 22`, `permitrootlogin no`, `pubkeyauthentication yes`, `passwordauthentication yes`, `maxauthtries 3`, `x11forwarding no`, `allowtcpforwarding yes`, dan `allowusers`), ditambah hasil `[SSH PORT TEST 1]` (port `20022` dapat diakses) dan `[SSH PORT TEST 2]` (port `22` tidak dapat diakses).
-3. **`[FAIL2BAN REPORT]`**: Port SSH yang dipantau (`maxretry`, `bantime`), daftar jail aktif (`fail2ban-client status`), dan status jail `sshd`.
-4. **`[UNATTENDED-UPGRADES]`**: OS family, status `auto_reboot_on_security_update`, serta status layanan/timer/cron auto-update keamanan.
-5. **`[TOOLS REPORT]`**: Identitas host/OS dan hasil verifikasi binary tiap tool monitoring (`htop`, `ncdu`, `btop`, `iotop`, `nethogs`, `duf`, `sysstat`).
-6. **`[FIREWALL REPORT]`**: Backend firewall (`ufw`/`firewalld`/`nftables`), kebijakan *default-deny*, daftar port TCP/UDP yang dibuka, serta output aturan aktif.
-7. **`[NTP REPORT]`**: Path konfigurasi Chrony, waktu sistem terbaru, output `chronyc tracking`, dan `chronyc sources`.
-8. **`[SYSCTL REPORT]`**: Versi kernel, status TCP BBR (`AKTIF` / `FALLBACK`), serta nilai parameter `sysctl` yang terverifikasi.
-9. **`[SWAP & MEMORY REPORT]`**: Tipe root filesystem, aksi swapfile (`DIBUAT BARU` / `DIPERTAHANKAN` / `DILEWATI`), nilai `vm.swappiness`/`vm.vfs_cache_pressure`, `swapon --show`, dan `free -h`.
-10. **`[LOG LIMITS REPORT]`**: Konfigurasi `SystemMaxUse`/`MaxRetentionSec`/`Compress`, penggunaan disk `journalctl --disk-usage`, dan versi `logrotate`.
-11. **`[HOSTNAME & ULIMIT REPORT]`**: Hostname OS aktif, kebijakan hostname (`DIPERTAHANKAN` / `DIUBAH`), batas PAM `nofile`, dan `DefaultLimitNOFILE` systemd/OpenRC.
-12. **`[QEMU-GA REPORT]`**: Tipe virtualisasi, ketersediaan channel virtio-serial, status instalasi/lewati, versi binary `qemu-ga`, dan status service.
-13. **`[PROMETHEUS REPORT]`**: Versi & arsitektur Prometheus, URL listen, retensi TSDB, hasil `promtool check config`, jumlah target aktif, status Node Exporter, dan status port firewall.
-14. **`[GRAFANA REPORT]`**: Versi Grafana, status database (`ok`), URL listen, lokasi `grafana.ini`, URL datasource Prometheus yang diprovisioning, dan status port firewall.
-15. **`[AUDITD REPORT]`**: Batas log (`50 MB x 5`), status service `auditd`, jumlah rule CIS yang termuat (`auditctl -l`), dan status kernel audit (`auditctl -s`).
-16. **`[MAC REPORT]`**: Engine MAC (`SELinux` / `AppArmor` / `LSM Check`), daftar kernel LSM aktif, serta status mode runtime & konfigurasi persisten.
+`ansible.cfg` mengaktifkan `stdout_callback = yaml`, `profile_tasks`, dan `timer`. Seluruh 25 playbook menjalankan **Self-Test (`assert` + `debug`)** di akhir eksekusi sehingga hasil verifikasi tampil terstruktur di terminal:
+1. **`[UPDATE RESULT]`** — OS, kernel aktif, status update, dan status perlu reboot.
+2. **`[EPEL REPORT]`** — Status repositori EPEL & CRB/PowerTools (RedHat).
+3. **`[UNATTENDED-UPGRADES]`** — Status paket, timer systemd, atau cron update keamanan.
+4. **`[TIMEZONE REPORT]`** — Zona waktu target, output `date +"%Z %z"`, dan symlink `/etc/localtime`.
+5. **`[NTP REPORT]`** — Service `chrony`/`chronyd`, owner `/var/lib/chrony`, `chronyc tracking`, dan `chronyc sources`.
+6. **`[HOSTNAME REPORT]`** — OS hostname aktif dan status guard `cloud-init`.
+7. **`[USER SUDO REPORT]`** — Output `id <user>`, shell login, status SSH pubkey, dan verifikasi `sudo -l`.
+8. **`[TOOLS REPORT]`** — Hasil verifikasi 7 tool CLI (`htop`, `ncdu`, `iotop`, `nethogs`, `sysstat`/`sar`, `btop`, `duf`) dan status kolektor `sysstat`.
+9. **`[TCP BBR REPORT]`** — Dukungan kernel dan nilai `net.core.default_qdisc` / `net.ipv4.tcp_congestion_control`.
+10. **`[SYSCTL REPORT]`** — Nilai aktif parameter hardening kernel & jaringan.
+11. **`[SWAPFILE REPORT]`** — Tipe root filesystem, aksi swapfile, `/proc/swaps`, dan `free -h`.
+12. **`[VM MEMORY REPORT]`** — Nilai aktif `vm.swappiness` dan `vm.vfs_cache_pressure`.
+13. **`[JOURNALD REPORT]`** — Status `systemd-journald`, batas ukuran/retensi, dan `journalctl --disk-usage`.
+14. **`[LOGROTATE REPORT]`** — Versi `logrotate`, kompresi, dry-run validation, dan scheduler aktif.
+15. **`[ULIMIT REPORT]`** — Batas PAM `nofile`, `DefaultLimitNOFILE` systemd / `rc_ulimit` OpenRC, dan `fs.file-max`.
+16. **`[QEMU-GA REPORT]`** — Virtualisasi, channel virtio-serial, versi `qemu-ga`, dan status service.
+17. **`[NODE EXPORTER REPORT]`** — Versi, arsitektur, dan URL endpoint `/metrics`.
+18. **`[PROMETHEUS REPORT]`** — Versi, URL listen, retensi TSDB, hasil `promtool check config`, dan jumlah target aktif.
+19. **`[GRAFANA REPORT]`** — Nama service, versi, status database (`/api/health`), URL listen, lokasi `grafana.ini`, dan status datasource Prometheus.
+20. **`[AUDITD REPORT]`** — Batas rotasi log, status service, jumlah rule CIS termuat (`auditctl -l`), dan status kernel audit (`auditctl -s`).
+21. **`[MAC REPORT]`** — Engine MAC (`SELinux` / `AppArmor` / `LSM Check`), daftar kernel LSM aktif, dan status enforcement.
+22. **`[FIREWALL REPORT]`** — Backend (`ufw`/`firewalld`/`nftables`), daftar port TCP/UDP terbuka, status port `22`, dan aturan aktif.
+23. **`[FAIL2BAN REPORT]`** — `banaction` adaptif yang dipakai, port SSH terpantau, daftar jail aktif, dan status jail `sshd`.
+24. **`[USER LOCK REPORT]`** — Daftar user ter-whitelist, user terkunci, dan peringatan guard bila sesi bootstrap aktif dilewati.
+25. **`[SSH HARDENING REPORT]`** — Verifikasi konfigurasi efektif `sshd -T`, status port `20022` aktif, dan konfirmasi port `22` tertutup.
 
 ---
 
