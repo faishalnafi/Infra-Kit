@@ -55,6 +55,23 @@ grafana_http_port: 3000
 grafana_prometheus_url: "http://127.0.0.1:{{ prometheus_port }}"
 
 # ------------------------------------------------------------------------------
+# Opt-In Container Stacks & Control Panels (default bind aman ke loopback)
+# ------------------------------------------------------------------------------
+portainer_bind_host: "127.0.0.1"
+portainer_https_port: 9443
+portainer_enable_edge: false
+portainer_edge_port: 8000
+
+npm_admin_bind_host: "127.0.0.1"
+npm_admin_port: 81
+
+dokploy_bind_host: "127.0.0.1"
+dokploy_port: 3000
+
+aapanel_port: 7800
+cyberpanel_port: 8090
+
+# ------------------------------------------------------------------------------
 # Centralized Host Firewall (satu-satunya pengatur UFW / firewalld / nftables)
 # ------------------------------------------------------------------------------
 firewall_ssh_port: "{{ ssh_target_port }}"
@@ -62,5 +79,11 @@ firewall_enable_web_ports: false
 firewall_open_prometheus: false
 firewall_open_node_exporter: false
 firewall_open_grafana: false
+firewall_open_docker_swarm: false
+firewall_open_portainer: false
+firewall_open_npm_admin: false
+firewall_open_dokploy: false
+firewall_open_aapanel: false
+firewall_open_cyberpanel: false
 firewall_extra_tcp_ports: []
 firewall_extra_udp_ports: []
