@@ -1,0 +1,133 @@
+---
+- name: Stage 36 | Install & Verify Ansible Control Node Tooling (Opt-In, All 6 OS Families)
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    # Di Ubuntu, default menggunakan PPA resmi ppa:ansible/ansible untuk versi terbaru.
+    ansible_ubuntu_use_ppa: true
+    ansible_install_extras: true
+
+  tasks:
+    # ==================================================================
+    # 1. PREFLIGHT & INSTALASI ANSIBLE (SEMUA 6 FAMILY INDUK LINUX)
+    # ==================================================================
+    - name: RedHat Family | Verify EPEL repository is enabled (except Fedora)
+      ansible.builtin.shell: |
+        if command -v dnf >/dev/null 2>&1; then
+          dnf repolist --enabled | grep -qi epel
+        else
+          yum repolist enabled | grep -qi epel
+        fi
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+      register: epel_preflight
+      failed_when: false
+      changed_when: false
+
+    - name: RedHat Family | Assert EPEL repository is active before installing ansible
+      ansible.builtin.assert:
+        that:
+          - epel_preflight.rc == 0
+        fail_msg: "GAGAL: Repositori EPEL belum aktif pada {{ inventory_hostname }}. Jalankan playbooks/02-epel-repo.yml terlebih dahulu."
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+
+    - name: Ubuntu | Install software-properties-common for Ansible PPA
+      ansible.builtin.apt:
+        name: software-properties-common
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when:
+        - ansible_distribution == "Ubuntu"
+        - ansible_ubuntu_use_ppa | bool
+
+    - name: Ubuntu | Add official ppa:ansible/ansible repository
+      ansible.builtin.apt_repository:
+        repo: "ppa:ansible/ansible"
+        state: present
+        update_cache: true
+      when:
+        - ansible_distribution == "Ubuntu"
+        - ansible_ubuntu_use_ppa | bool
+
+    - name: Debian Family | Install ansible and Python runtime dependencies
+      ansible.builtin.apt:
+        name: "{{ ['ansible', 'python3'] + (['git', 'sshpass'] if (ansible_install_extras | bool) else []) }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: RedHat Family | Install ansible and Python runtime dependencies
+      ansible.builtin.package:
+        name: "{{ ['ansible', 'python3'] + (['git', 'sshpass'] if (ansible_install_extras | bool) else []) }}"
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: SUSE Family | Install ansible via zypper
+      ansible.builtin.shell: >-
+        zypper --non-interactive refresh >/dev/null &&
+        zypper --non-interactive install -y ansible python3 {{ 'git sshpass' if (ansible_install_extras | bool) else '' }}
+      when: ansible_os_family == "Suse"
+      register: suse_ansible_install
+      changed_when: "'Nothing to do.' not in suse_ansible_install.stdout"
+
+    - name: Archlinux Family | Install ansible via pacman
+      ansible.builtin.command: "pacman -Sy --noconfirm --needed ansible python {{ 'git sshpass' if (ansible_install_extras | bool) else '' }}"
+      when: ansible_os_family == "Archlinux"
+      register: arch_ansible_install
+      changed_when: "'there is nothing to do' not in arch_ansible_install.stdout"
+
+    - name: Alpine Family | Install ansible via apk
+      ansible.builtin.command: "apk add --no-cache ansible python3 {{ 'git sshpass' if (ansible_install_extras | bool) else '' }}"
+      when: ansible_os_family == "Alpine"
+      register: alpine_ansible_install
+      changed_when: "'Installing' in alpine_ansible_install.stdout"
+
+    - name: Gentoo Family | Install ansible via emerge
+      ansible.builtin.command: "emerge --noreplace app-admin/ansible {{ 'dev-vcs/git net-misc/sshpass' if (ansible_install_extras | bool) else '' }}"
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_ansible_install
+      changed_when: "'>>> Installing' in gentoo_ansible_install.stdout"
+
+    # ==================================================================
+    # 2. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Self-Test 1 | Verify ansible and ansible-playbook binaries
+      ansible.builtin.command: ansible --version
+      register: ansible_ver_cmd
+      changed_when: false
+
+    - name: Self-Test 2 | Verify ansible-playbook executable
+      ansible.builtin.command: ansible-playbook --version
+      register: ansible_pb_ver_cmd
+      changed_when: false
+
+    - name: Self-Test 3 | Verify python3 availability
+      ansible.builtin.command: python3 --version
+      register: ansible_py_ver_cmd
+      changed_when: false
+
+    - name: Self-Test 4 | Assert Ansible and Python3 are executable
+      ansible.builtin.assert:
+        that:
+          - "ansible_ver_cmd.rc == 0"
+          - "ansible_pb_ver_cmd.rc == 0"
+          - "ansible_py_ver_cmd.rc == 0"
+        fail_msg: "GAGAL: Ansible atau Python3 tidak dapat dijalankan!"
+        success_msg: "SUKSES: Ansible terpasang dan siap digunakan."
+
+    - name: Self-Test Summary | Display Ansible report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[ANSIBLE REPORT] Host       : {{ inventory_hostname }} ({{ ansible_distribution }} / {{ ansible_os_family }})"
+          - "[ANSIBLE REPORT] Python     : {{ ansible_py_ver_cmd.stdout | trim }}"
+          - "[ANSIBLE REPORT] Version    :"
+          - "{{ ansible_ver_cmd.stdout_lines }}"
+          - "=================================================================="

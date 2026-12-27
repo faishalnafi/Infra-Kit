@@ -1,0 +1,20 @@
+---
+# Template penyimpanan & konfigurasi WireGuard Clients (Infra-Kit)
+#
+# Direktori ini otomatis dipakai oleh:
+#   - Stage 34 (playbooks/34-wireguard-server.yml)  -> menyimpan metadata publik server ke `server-info.yml`
+#   - Stage 35 (playbooks/35-wireguard-clients.yml) -> menyimpan hasil konfigurasi tiap client (`<host>-<iface>.conf`)
+#                                                      dan data peer publik ke `peers/<host>.yml`
+#
+# File `.conf`, `.key`, `.pub`, `.psk`, `server-info.yml`, dan `peers/` dikecualikan oleh `.gitignore`
+# agar private key tidak pernah ter-commit ke Git.
+#
+# Contoh override variabel client atau static peers bila diperlukan:
+# wireguard_client_address: "10.8.0.2/32"
+# wireguard_client_allowed_ips: "10.8.0.0/24"   # Ganti ke "0.0.0.0/0, ::/0" untuk full-tunnel VPN
+# wireguard_client_dns: "1.1.1.1, 9.9.9.9"
+# wireguard_peers:
+#   - name: "laptop-nafi"
+#     public_key: "<CLIENT_PUBLIC_KEY>"
+#     allowed_ips: "10.8.0.10/32"
+#     persistent_keepalive: 25

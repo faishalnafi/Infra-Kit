@@ -1,0 +1,411 @@
+---
+- name: Stage 35 | Install, Configure & Auto-Connect WireGuard Clients (Opt-In, All 6 OS Families)
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_wg_client_iface: "{{ wireguard_interface | default('wg0') }}"
+    effective_wg_subnet: "{{ wireguard_subnet | default('10.8.0.0/24') }}"
+    effective_wg_client_allowed_ips: "{{ wireguard_client_allowed_ips | default(effective_wg_subnet) }}"
+    effective_wg_client_dns: "{{ wireguard_client_dns | default('') }}"
+    effective_wg_client_keepalive: "{{ wireguard_client_keepalive | default(25) | int }}"
+    wireguard_client_private_key: ""
+    wireguard_auto_register_on_server: true
+    wireguard_auto_connect_ping_test: true
+    effective_wg_clients_dir: "{{ (playbook_dir | dirname) if ((playbook_dir | basename) == 'playbooks') else playbook_dir }}/wireguard-clients"
+
+  tasks:
+    # ==================================================================
+    # 1. GUARD ANTI-KONFLIK & INSTALASI WIREGUARD CLIENT (6 FAMILY OS)
+    # ==================================================================
+    - name: Assert client playbook is not colliding with same interface on a wireguard_server host
+      ansible.builtin.assert:
+        that:
+          - "inventory_hostname not in groups.get('wireguard_server', [])"
+        fail_msg: "GAGAL: Host '{{ inventory_hostname }}' terdaftar di grup [wireguard_server]. Gunakan host client terpisah di [wireguard_clients] atau targetkan dengan -l."
+
+    - name: RedHat Family | Verify EPEL repository is enabled (except Fedora)
+      ansible.builtin.shell: |
+        if command -v dnf >/dev/null 2>&1; then
+          dnf repolist --enabled | grep -qi epel
+        else
+          yum repolist enabled | grep -qi epel
+        fi
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+      register: epel_preflight
+      failed_when: false
+      changed_when: false
+
+    - name: RedHat Family | Assert EPEL repository is active before installing wireguard-tools
+      ansible.builtin.assert:
+        that:
+          - epel_preflight.rc == 0
+        fail_msg: "GAGAL: Repositori EPEL belum aktif pada {{ inventory_hostname }}. Jalankan playbooks/02-epel-repo.yml terlebih dahulu."
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+
+    - name: Debian Family | Install wireguard-tools
+      ansible.builtin.apt:
+        name: wireguard-tools
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: RedHat Family | Install wireguard-tools
+      ansible.builtin.package:
+        name: wireguard-tools
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: SUSE Family | Install wireguard-tools via zypper
+      ansible.builtin.shell: zypper --non-interactive refresh >/dev/null && zypper --non-interactive install -y wireguard-tools
+      when: ansible_os_family == "Suse"
+      register: suse_wg_client_install
+      changed_when: "'Nothing to do.' not in suse_wg_client_install.stdout"
+
+    - name: Archlinux Family | Install wireguard-tools via pacman
+      ansible.builtin.command: pacman -Sy --noconfirm --needed wireguard-tools
+      when: ansible_os_family == "Archlinux"
+      register: arch_wg_client_install
+      changed_when: "'there is nothing to do' not in arch_wg_client_install.stdout"
+
+    - name: Alpine Family | Install wireguard-tools and wireguard-tools-openrc via apk
+      ansible.builtin.command: apk add --no-cache wireguard-tools wireguard-tools-openrc
+      when: ansible_os_family == "Alpine"
+      register: alpine_wg_client_install
+      changed_when: "'Installing' in alpine_wg_client_install.stdout"
+
+    - name: Gentoo Family | Install wireguard-tools via emerge
+      ansible.builtin.command: emerge --noreplace net-vpn/wireguard-tools
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_wg_client_install
+      changed_when: "'>>> Installing' in gentoo_wg_client_install.stdout"
+
+    # ==================================================================
+    # 2. PASTIKAN RESOLVCONF TERSEDIA BILA CLIENT MENGGUNAKAN DNS = ...
+    # ==================================================================
+    - name: Check whether resolvconf command exists when wireguard_client_dns is configured
+      ansible.builtin.command: which resolvconf
+      when: (effective_wg_client_dns | length) > 0
+      register: resolvconf_check
+      failed_when: false
+      changed_when: false
+
+    - name: Install openresolv on Arch / Alpine / Gentoo / SUSE / Debian if available
+      ansible.builtin.shell: |
+        if command -v apt-get >/dev/null 2>&1 && apt-cache show openresolv >/dev/null 2>&1; then
+          DEBIAN_FRONTEND=noninteractive apt-get install -y openresolv && echo "INSTALLED"
+        elif command -v pacman >/dev/null 2>&1; then
+          pacman -S --noconfirm --needed openresolv && echo "INSTALLED"
+        elif command -v apk >/dev/null 2>&1; then
+          apk add --no-cache openresolv && echo "INSTALLED"
+        elif command -v emerge >/dev/null 2>&1; then
+          emerge --noreplace net-dns/openresolv && echo "INSTALLED"
+        elif command -v zypper >/dev/null 2>&1; then
+          zypper --non-interactive install -y openresolv && echo "INSTALLED"
+        fi
+      when:
+        - (effective_wg_client_dns | length) > 0
+        - (resolvconf_check.rc | default(0)) != 0
+      register: openresolv_install_cmd
+      failed_when: false
+      changed_when: "'INSTALLED' in (openresolv_install_cmd.stdout | default(''))"
+
+    - name: Fallback systemd-resolved symlink for resolvconf on modern Ubuntu/RHEL when openresolv unavailable
+      ansible.builtin.shell: |
+        if ! command -v resolvconf >/dev/null 2>&1 && command -v resolvectl >/dev/null 2>&1; then
+          systemctl enable --now systemd-resolved
+          ln -sf /usr/bin/resolvectl /usr/local/bin/resolvconf
+          echo "SYMLINKED"
+        fi
+      when: (effective_wg_client_dns | length) > 0
+      register: resolvconf_shim
+      changed_when: "'SYMLINKED' in (resolvconf_shim.stdout | default(''))"
+
+    # ==================================================================
+    # 3. RESOLVE METADATA SERVER & ALOKASI IP CLIENT
+    # ==================================================================
+    - name: Check if {{ effective_wg_clients_dir }}/server-info.yml exists on control node
+      ansible.builtin.stat:
+        path: "{{ effective_wg_clients_dir }}/server-info.yml"
+      delegate_to: localhost
+      become: false
+      register: wg_server_info_stat
+
+    - name: Load {{ effective_wg_clients_dir }}/server-info.yml from control node when present
+      ansible.builtin.slurp:
+        src: "{{ effective_wg_clients_dir }}/server-info.yml"
+      when: wg_server_info_stat.stat.exists | default(false)
+      delegate_to: localhost
+      become: false
+      register: wg_server_info_raw
+
+    - name: Resolve WireGuard server endpoint, public key, and client IP address
+      ansible.builtin.set_fact:
+        wg_saved_info: "{{ ((wg_server_info_raw.content | default('') | b64decode | from_yaml) or {}) if (wg_server_info_stat.stat.exists | default(false)) else {} }}"
+        wg_server_host_ref: "{{ (groups.get('wireguard_server', []) | default([''], true))[0] | default('') }}"
+
+    - name: Compute resolved server connection parameters and client VPN IP
+      ansible.builtin.set_fact:
+        resolved_wg_server_pubkey: >-
+          {{
+            (wireguard_server_public_key | default(''))
+            or ((hostvars[wg_server_host_ref]['wg_server_public_key_resolved'] | default('')) if (wg_server_host_ref in hostvars) else '')
+            or (wg_saved_info.get('wireguard_server_public_key', ''))
+          }}
+        resolved_wg_server_endpoint: >-
+          {{
+            (wireguard_server_endpoint | default(''))
+            or ((hostvars[wg_server_host_ref]['wg_server_endpoint_resolved'] | default('')) if (wg_server_host_ref in hostvars) else '')
+            or (wg_saved_info.get('wireguard_server_endpoint', ''))
+          }}
+        resolved_wg_server_vpn_ip: >-
+          {{
+            ((hostvars[wg_server_host_ref]['effective_wg_server_vpn_ip'] | default('')) if (wg_server_host_ref in hostvars) else '')
+            or (wg_saved_info.get('wireguard_server_vpn_ip', ''))
+            or (wireguard_server_vpn_ip | default('10.8.0.1'))
+          }}
+        resolved_wg_subnet: >-
+          {{
+            ((hostvars[wg_server_host_ref]['effective_wg_subnet'] | default('')) if (wg_server_host_ref in hostvars) else '')
+            or (wg_saved_info.get('wireguard_subnet', ''))
+            or effective_wg_subnet
+          }}
+        resolved_wg_client_address: >-
+          {{
+            wireguard_client_address
+            if (wireguard_client_address is defined and (wireguard_client_address | length > 0))
+            else (
+              ((((hostvars[wg_server_host_ref]['effective_wg_subnet'] | default('')) if (wg_server_host_ref in hostvars) else '') or wg_saved_info.get('wireguard_subnet', '') or effective_wg_subnet).split('.')[0:3] | join('.')) ~ '.' ~ ((2 + (ansible_play_hosts.index(inventory_hostname) | int)) | string) ~ '/32'
+            )
+          }}
+
+    - name: Assert WireGuard server public key and endpoint are known before configuring client
+      ansible.builtin.assert:
+        that:
+          - "(resolved_wg_server_pubkey | length) > 0"
+          - "(resolved_wg_server_endpoint | length) > 0"
+          - "(resolved_wg_client_address | length) > 0"
+        fail_msg: >-
+          GAGAL: Metadata server WireGuard belum tersedia. Jalankan playbooks/34-wireguard-server.yml terlebih dahulu
+          atau set -e "wireguard_server_public_key=... wireguard_server_endpoint=<IP>:51820".
+        success_msg: "Server endpoint terdeteksi: {{ resolved_wg_server_endpoint }} (client IP: {{ resolved_wg_client_address }})."
+
+    # ==================================================================
+    # 4. KEYPAIR CLIENT, KONFIGURASI LOKAL & PENYIMPANAN KE TEMPLATE DIR
+    # ==================================================================
+    - name: Ensure /etc/wireguard directory exists on client
+      ansible.builtin.file:
+        path: /etc/wireguard
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Check if WireGuard client private key already exists
+      ansible.builtin.stat:
+        path: "/etc/wireguard/{{ effective_wg_client_iface }}.key"
+      register: wg_client_key_stat
+
+    - name: Write provided WireGuard client private key if specified
+      ansible.builtin.copy:
+        dest: "/etc/wireguard/{{ effective_wg_client_iface }}.key"
+        mode: "0600"
+        content: "{{ wireguard_client_private_key }}\n"
+      when: (wireguard_client_private_key | length) > 0
+      no_log: true
+
+    - name: Generate WireGuard client private and public keypair if missing
+      ansible.builtin.shell: |
+        umask 077
+        wg genkey | tee "/etc/wireguard/{{ effective_wg_client_iface }}.key" | wg pubkey > "/etc/wireguard/{{ effective_wg_client_iface }}.pub"
+      when:
+        - (wireguard_client_private_key | length) == 0
+        - not wg_client_key_stat.stat.exists
+      no_log: true
+      changed_when: true
+
+    - name: Ensure client public key exists from private key
+      ansible.builtin.shell: |
+        wg pubkey < "/etc/wireguard/{{ effective_wg_client_iface }}.key" > "/etc/wireguard/{{ effective_wg_client_iface }}.pub"
+      when: (wireguard_client_private_key | length) > 0
+      changed_when: true
+
+    - name: Read WireGuard client private and public keys
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop:
+        - "/etc/wireguard/{{ effective_wg_client_iface }}.key"
+        - "/etc/wireguard/{{ effective_wg_client_iface }}.pub"
+      register: wg_client_keys_raw
+      no_log: true
+
+    - name: Set WireGuard client key facts
+      ansible.builtin.set_fact:
+        wg_client_privkey: "{{ wg_client_keys_raw.results[0].content | b64decode | trim }}"
+        wg_client_pubkey: "{{ wg_client_keys_raw.results[1].content | b64decode | trim }}"
+        wg_client_allowed_ip_cidr: "{{ (resolved_wg_client_address.split('/')[0]) ~ '/32' }}"
+      no_log: true
+
+    - name: Render WireGuard client config payload
+      ansible.builtin.set_fact:
+        wg_client_conf_content: |
+          # Managed by Ansible (Infra-Kit) - Host: {{ inventory_hostname }}
+          [Interface]
+          PrivateKey = {{ wg_client_privkey }}
+          Address = {{ resolved_wg_client_address }}
+          {% if (effective_wg_client_dns | length) > 0 %}
+          DNS = {{ effective_wg_client_dns }}
+          {% endif %}
+
+          [Peer]
+          PublicKey = {{ resolved_wg_server_pubkey }}
+          Endpoint = {{ resolved_wg_server_endpoint }}
+          AllowedIPs = {{ effective_wg_client_allowed_ips }}
+          PersistentKeepalive = {{ effective_wg_client_keepalive }}
+      no_log: true
+
+    - name: Deploy /etc/wireguard/{{ effective_wg_client_iface }}.conf on client host
+      ansible.builtin.copy:
+        dest: "/etc/wireguard/{{ effective_wg_client_iface }}.conf"
+        owner: root
+        group: root
+        mode: "0600"
+        content: "{{ wg_client_conf_content }}"
+      no_log: true
+      register: wg_client_conf_file
+
+    - name: Ensure control-node WireGuard output directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0750"
+      loop:
+        - "{{ effective_wg_clients_dir }}"
+        - "{{ effective_wg_clients_dir }}/peers"
+      delegate_to: localhost
+      become: false
+
+    - name: Save generated client configuration to {{ effective_wg_clients_dir }}/{{ inventory_hostname }}-{{ effective_wg_client_iface }}.conf
+      ansible.builtin.copy:
+        dest: "{{ effective_wg_clients_dir }}/{{ inventory_hostname }}-{{ effective_wg_client_iface }}.conf"
+        mode: "0600"
+        content: "{{ wg_client_conf_content }}"
+      delegate_to: localhost
+      become: false
+      no_log: true
+
+    - name: Save client public peer definition to {{ effective_wg_clients_dir }}/peers/{{ inventory_hostname }}.yml
+      ansible.builtin.copy:
+        dest: "{{ effective_wg_clients_dir }}/peers/{{ inventory_hostname }}.yml"
+        mode: "0644"
+        content: |
+          name: "{{ inventory_hostname }}"
+          public_key: "{{ wg_client_pubkey }}"
+          allowed_ips: "{{ wg_client_allowed_ip_cidr }}"
+          persistent_keepalive: {{ effective_wg_client_keepalive }}
+      delegate_to: localhost
+      become: false
+
+    # ==================================================================
+    # 5. AUTO-REGISTER PEER KE SERVER (AGAR LANGSUNG AUTO-CONNECT)
+    # ==================================================================
+    - name: Register client peer block on WireGuard server and live-sync tunnel
+      block:
+        - name: Ensure peer entry for '{{ inventory_hostname }}' exists in server WireGuard config
+          ansible.builtin.blockinfile:
+            path: "/etc/wireguard/{{ effective_wg_client_iface }}.conf"
+            marker: "# {mark} ANSIBLE PEER - {{ inventory_hostname }}"
+            block: |
+              [Peer]
+              PublicKey = {{ wg_client_pubkey }}
+              AllowedIPs = {{ wg_client_allowed_ip_cidr }}
+              PersistentKeepalive = {{ effective_wg_client_keepalive }}
+          delegate_to: "{{ wg_server_host_ref }}"
+          register: wg_server_peer_reg
+
+        - name: Live-sync WireGuard server interface without dropping active tunnels
+          ansible.builtin.shell: |
+            tmp_conf="$(mktemp)"
+            trap 'rm -f "$tmp_conf"' EXIT
+            wg-quick strip "{{ effective_wg_client_iface }}" > "$tmp_conf"
+            wg syncconf "{{ effective_wg_client_iface }}" "$tmp_conf"
+          delegate_to: "{{ wg_server_host_ref }}"
+          when: wg_server_peer_reg.changed | default(false)
+          changed_when: true
+      throttle: 1
+      when:
+        - wireguard_auto_register_on_server | bool
+        - (wg_server_host_ref | length) > 0
+
+    # ==================================================================
+    # 6. AKTIVASI WIREGUARD CLIENT TUNNEL & VERIFIKASI AUTO-CONNECT
+    # ==================================================================
+    - name: OpenRC | Create wg-quick.{{ effective_wg_client_iface }} service symlink
+      ansible.builtin.file:
+        src: /etc/init.d/wg-quick
+        dest: "/etc/init.d/wg-quick.{{ effective_wg_client_iface }}"
+        state: link
+      when: ansible_service_mgr != "systemd"
+
+    - name: Set WireGuard client service name
+      ansible.builtin.set_fact:
+        wg_client_service_name: "{{ 'wg-quick@' ~ effective_wg_client_iface if ansible_service_mgr == 'systemd' else 'wg-quick.' ~ effective_wg_client_iface }}"
+
+    - name: Enable and start WireGuard client tunnel service
+      ansible.builtin.service:
+        name: "{{ wg_client_service_name }}"
+        enabled: true
+        state: started
+      register: wg_client_svc_start
+
+    - name: Restart WireGuard client tunnel if config changed on already running service
+      ansible.builtin.service:
+        name: "{{ wg_client_service_name }}"
+        state: restarted
+      when:
+        - wg_client_conf_file.changed | default(false)
+        - not (wg_client_svc_start.changed | default(false))
+
+    - name: Self-Test 1 | Verify WireGuard client interface via wg show
+      ansible.builtin.command: "wg show {{ effective_wg_client_iface }}"
+      register: wg_client_show
+      changed_when: false
+
+    - name: Self-Test 2 | Test VPN tunnel connectivity to WireGuard server ({{ resolved_wg_server_vpn_ip }})
+      ansible.builtin.command: "ping -c 2 -W 3 {{ resolved_wg_server_vpn_ip }}"
+      when:
+        - wireguard_auto_connect_ping_test | bool
+        - wireguard_auto_register_on_server | bool
+        - (wg_server_host_ref | length) > 0
+      register: wg_client_ping_test
+      retries: 3
+      delay: 2
+      until: wg_client_ping_test.rc == 0
+      changed_when: false
+
+    - name: Self-Test 3 | Assert WireGuard client interface and auto-connect are operational
+      ansible.builtin.assert:
+        that:
+          - "wg_client_show.rc == 0"
+          - "wg_client_pubkey in wg_client_show.stdout"
+          - "((not (wireguard_auto_connect_ping_test | bool)) or (not (wireguard_auto_register_on_server | bool)) or ((wg_server_host_ref | length) == 0)) or (wg_client_ping_test.rc == 0)"
+        fail_msg: "GAGAL: WireGuard Client {{ effective_wg_client_iface }} gagal aktif atau gagal ping ke server VPN."
+        success_msg: "SUKSES: WireGuard Client ({{ effective_wg_client_iface }}) aktif dan tersimpan di {{ effective_wg_clients_dir }}."
+
+    - name: Self-Test Summary | Display WireGuard Client report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[WIREGUARD CLIENT REPORT] Host         : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[WIREGUARD CLIENT REPORT] Interface    : {{ effective_wg_client_iface }} ({{ resolved_wg_client_address }})"
+          - "[WIREGUARD CLIENT REPORT] Public Key   : {{ wg_client_pubkey }}"
+          - "[WIREGUARD CLIENT REPORT] Server Peer  : {{ resolved_wg_server_endpoint }}"
+          - "[WIREGUARD CLIENT REPORT] Saved Config : {{ effective_wg_clients_dir }}/{{ inventory_hostname }}-{{ effective_wg_client_iface }}.conf"
+          - "[WIREGUARD CLIENT REPORT] Auto-Connect : {{ 'TERHUBUNG (ping ' ~ resolved_wg_server_vpn_ip ~ ' OK)' if (wg_client_ping_test is defined and (wg_client_ping_test.rc | default(1)) == 0) else 'INTERFACE AKTIF (pastikan peer terdaftar di server jika server eksternal)' }}"
+          - "=================================================================="

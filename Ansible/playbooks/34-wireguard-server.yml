@@ -1,0 +1,338 @@
+---
+- name: Stage 34 | Install & Configure WireGuard VPN Server (Opt-In, All 6 OS Families)
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_wg_iface: "{{ wireguard_interface | default('wg0') }}"
+    effective_wg_port: "{{ wireguard_port | default(51820) | int }}"
+    effective_wg_subnet: "{{ wireguard_subnet | default('10.8.0.0/24') }}"
+    effective_wg_server_vpn_ip: "{{ wireguard_server_vpn_ip | default('10.8.0.1') }}"
+    wireguard_enable_nat: true
+    wireguard_wan_interface: "{{ ansible_default_ipv4.interface | default('eth0') }}"
+    wireguard_peers: []
+    effective_wg_clients_dir: "{{ (playbook_dir | dirname) if ((playbook_dir | basename) == 'playbooks') else playbook_dir }}/wireguard-clients"
+
+  tasks:
+    # ==================================================================
+    # 1. PREFLIGHT & INSTALASI WIREGUARD TOOLS (6 FAMILY LINUX)
+    # ==================================================================
+    - name: RedHat Family | Verify EPEL repository is enabled (except Fedora)
+      ansible.builtin.shell: |
+        if command -v dnf >/dev/null 2>&1; then
+          dnf repolist --enabled | grep -qi epel
+        else
+          yum repolist enabled | grep -qi epel
+        fi
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+      register: epel_preflight
+      failed_when: false
+      changed_when: false
+
+    - name: RedHat Family | Assert EPEL repository is active before installing wireguard-tools
+      ansible.builtin.assert:
+        that:
+          - epel_preflight.rc == 0
+        fail_msg: "GAGAL: Repositori EPEL belum aktif pada {{ inventory_hostname }}. Jalankan playbooks/02-epel-repo.yml terlebih dahulu."
+      when:
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+
+    - name: Debian Family | Install wireguard-tools and iptables
+      ansible.builtin.apt:
+        name:
+          - wireguard-tools
+          - iptables
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: RedHat Family | Install wireguard-tools and iptables
+      ansible.builtin.package:
+        name:
+          - wireguard-tools
+          - iptables
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: SUSE Family | Install wireguard-tools and iptables via zypper
+      ansible.builtin.shell: zypper --non-interactive refresh >/dev/null && zypper --non-interactive install -y wireguard-tools iptables
+      when: ansible_os_family == "Suse"
+      register: suse_wg_install
+      changed_when: "'Nothing to do.' not in suse_wg_install.stdout"
+
+    - name: Archlinux Family | Install wireguard-tools and iptables via pacman
+      ansible.builtin.command: pacman -Sy --noconfirm --needed wireguard-tools iptables
+      when: ansible_os_family == "Archlinux"
+      register: arch_wg_install
+      changed_when: "'there is nothing to do' not in arch_wg_install.stdout"
+
+    - name: Alpine Family | Install wireguard-tools, wireguard-tools-openrc, and iptables via apk
+      ansible.builtin.command: apk add --no-cache wireguard-tools wireguard-tools-openrc iptables
+      when: ansible_os_family == "Alpine"
+      register: alpine_wg_install
+      changed_when: "'Installing' in alpine_wg_install.stdout"
+
+    - name: Gentoo Family | Install wireguard-tools and iptables via emerge
+      ansible.builtin.command: emerge --noreplace net-vpn/wireguard-tools net-firewall/iptables
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_wg_install
+      changed_when: "'>>> Installing' in gentoo_wg_install.stdout"
+
+    # ==================================================================
+    # 2. IP FORWARDING UNTUK ROUTING VPN (TANPA MENGGANDAKAN STAGE 10)
+    # ==================================================================
+    - name: Detect container guest context
+      ansible.builtin.set_fact:
+        is_container_guest: >-
+          {{
+            (ansible_virtualization_role | default('') == 'guest') and
+            (ansible_virtualization_type | default('') in ['docker', 'lxc', 'podman', 'openvz', 'container'])
+          }}
+
+    - name: Check current net.ipv4.ip_forward setting
+      ansible.builtin.command: sysctl -n net.ipv4.ip_forward
+      register: wg_ip_forward_check
+      changed_when: false
+      failed_when: false
+
+    - name: Enable net.ipv4.ip_forward in /etc/sysctl.d/95-infra-kit-wireguard.conf if not yet enabled
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/95-infra-kit-wireguard.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          net.ipv4.ip_forward = 1
+      when:
+        - not (is_container_guest | bool)
+        - (wg_ip_forward_check.stdout | default('0') | trim) != "1"
+      notify: Reload WireGuard sysctl
+
+    - name: Flush handlers to apply WireGuard sysctl
+      ansible.builtin.meta: flush_handlers
+
+    # ==================================================================
+    # 3. KEYPAIR SERVER (IDEMPOTEN) & EKSPOR METADATA NON-RAHASIA
+    # ==================================================================
+    - name: Ensure /etc/wireguard directory exists with strict permissions
+      ansible.builtin.file:
+        path: /etc/wireguard
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Check if WireGuard server private key already exists
+      ansible.builtin.stat:
+        path: "/etc/wireguard/{{ effective_wg_iface }}.key"
+      register: wg_server_key_stat
+
+    - name: Generate WireGuard server private and public keypair
+      ansible.builtin.shell: |
+        umask 077
+        wg genkey | tee "/etc/wireguard/{{ effective_wg_iface }}.key" | wg pubkey > "/etc/wireguard/{{ effective_wg_iface }}.pub"
+      when: not wg_server_key_stat.stat.exists
+      no_log: true
+      changed_when: true
+
+    - name: Ensure strict permissions on WireGuard server key files
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "/etc/wireguard/{{ effective_wg_iface }}.key", mode: "0600" }
+        - { path: "/etc/wireguard/{{ effective_wg_iface }}.pub", mode: "0644" }
+
+    - name: Read WireGuard server private key
+      ansible.builtin.slurp:
+        src: "/etc/wireguard/{{ effective_wg_iface }}.key"
+      register: wg_server_privkey_raw
+      no_log: true
+
+    - name: Read WireGuard server public key
+      ansible.builtin.slurp:
+        src: "/etc/wireguard/{{ effective_wg_iface }}.pub"
+      register: wg_server_pubkey_raw
+
+    - name: Set WireGuard server endpoint and key facts
+      ansible.builtin.set_fact:
+        wg_server_privkey: "{{ wg_server_privkey_raw.content | b64decode | trim }}"
+        wg_server_public_key_resolved: "{{ wg_server_pubkey_raw.content | b64decode | trim }}"
+        wg_server_endpoint_resolved: "{{ wireguard_server_endpoint if ((wireguard_server_endpoint | default('') | length) > 0) else ((ansible_default_ipv4.address | default(ansible_host | default(inventory_hostname))) ~ ':' ~ (effective_wg_port | string)) }}"
+        wg_server_cidr: "{{ effective_wg_server_vpn_ip }}/{{ (effective_wg_subnet.split('/')[1]) if ('/' in effective_wg_subnet) else '24' }}"
+      no_log: true
+
+    - name: Ensure control-node WireGuard template directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0750"
+      loop:
+        - "{{ effective_wg_clients_dir }}"
+        - "{{ effective_wg_clients_dir }}/peers"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: Export server public endpoint metadata to {{ effective_wg_clients_dir }}/server-info.yml
+      ansible.builtin.copy:
+        dest: "{{ effective_wg_clients_dir }}/server-info.yml"
+        mode: "0644"
+        content: |
+          # Generated by Ansible Stage 34 (non-secret server endpoint metadata for Stage 35 auto-connect)
+          wireguard_server_public_key: "{{ wg_server_public_key_resolved }}"
+          wireguard_server_endpoint: "{{ wg_server_endpoint_resolved }}"
+          wireguard_server_vpn_ip: "{{ effective_wg_server_vpn_ip }}"
+          wireguard_subnet: "{{ effective_wg_subnet }}"
+          wireguard_port: {{ effective_wg_port }}
+          wireguard_interface: "{{ effective_wg_iface }}"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    # ==================================================================
+    # 4. GABUNGKAN PEERS DARI VARIABEL & FILE PEER CLIENT YANG SUDAH ADA
+    # ==================================================================
+    - name: Find saved client peer definitions in {{ effective_wg_clients_dir }}/peers
+      ansible.builtin.find:
+        paths: "{{ effective_wg_clients_dir }}/peers"
+        patterns: "*.yml"
+      delegate_to: localhost
+      become: false
+      register: saved_peer_files
+
+    - name: Slurp saved client peer definitions
+      ansible.builtin.slurp:
+        src: "{{ item.path }}"
+      loop: "{{ saved_peer_files.files | default([]) }}"
+      delegate_to: localhost
+      become: false
+      register: saved_peer_contents
+      no_log: true
+
+    - name: Merge explicit wireguard_peers and saved client peer definitions
+      ansible.builtin.set_fact:
+        merged_wireguard_peers: >-
+          {{
+            (wireguard_peers | default([])) +
+            (
+              saved_peer_contents.results | default([])
+              | map(attribute='content')
+              | map('b64decode')
+              | map('from_yaml')
+              | reject('none')
+              | rejectattr('public_key', 'in', (wireguard_peers | default([]) | map(attribute='public_key') | list))
+              | list
+            )
+          }}
+      no_log: true
+
+    # ==================================================================
+    # 5. KONFIGURASI SERVER INTERFACE & AKTIVASI WG-QUICK SERVICE
+    # ==================================================================
+    - name: Deploy WireGuard server configuration /etc/wireguard/{{ effective_wg_iface }}.conf
+      ansible.builtin.copy:
+        dest: "/etc/wireguard/{{ effective_wg_iface }}.conf"
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          [Interface]
+          Address = {{ wg_server_cidr }}
+          ListenPort = {{ effective_wg_port }}
+          PrivateKey = {{ wg_server_privkey }}
+          {% if wireguard_enable_nat | bool %}
+          PostUp = iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o {{ wireguard_wan_interface }} -j MASQUERADE
+          PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -o {{ wireguard_wan_interface }} -j MASQUERADE
+          {% endif %}
+          {% for peer in merged_wireguard_peers %}
+
+          # Peer: {{ peer.name | default('client-' ~ loop.index) }}
+          [Peer]
+          PublicKey = {{ peer.public_key }}
+          {% if peer.preshared_key is defined and (peer.preshared_key | length > 0) %}
+          PresharedKey = {{ peer.preshared_key }}
+          {% endif %}
+          AllowedIPs = {{ peer.allowed_ips }}
+          {% if peer.persistent_keepalive is defined %}
+          PersistentKeepalive = {{ peer.persistent_keepalive }}
+          {% endif %}
+          {% endfor %}
+      no_log: true
+      register: wg_server_conf
+
+    - name: OpenRC | Create wg-quick.{{ effective_wg_iface }} service symlink
+      ansible.builtin.file:
+        src: /etc/init.d/wg-quick
+        dest: "/etc/init.d/wg-quick.{{ effective_wg_iface }}"
+        state: link
+      when: ansible_service_mgr != "systemd"
+
+    - name: Set WireGuard server service name
+      ansible.builtin.set_fact:
+        wg_server_service_name: "{{ 'wg-quick@' ~ effective_wg_iface if ansible_service_mgr == 'systemd' else 'wg-quick.' ~ effective_wg_iface }}"
+
+    - name: Enable and start WireGuard server service
+      ansible.builtin.service:
+        name: "{{ wg_server_service_name }}"
+        enabled: true
+        state: started
+      register: wg_server_svc_start
+
+    - name: Live-sync WireGuard peers if config changed while interface was already active
+      ansible.builtin.shell: |
+        tmp_conf="$(mktemp)"
+        trap 'rm -f "$tmp_conf"' EXIT
+        wg-quick strip "{{ effective_wg_iface }}" > "$tmp_conf"
+        wg syncconf "{{ effective_wg_iface }}" "$tmp_conf"
+      when:
+        - wg_server_conf.changed | default(false)
+        - not (wg_server_svc_start.changed | default(false))
+      changed_when: true
+
+    # ==================================================================
+    # 6. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Self-Test 1 | Check active WireGuard server interface via wg show
+      ansible.builtin.command: "wg show {{ effective_wg_iface }}"
+      register: wg_server_show
+      changed_when: false
+
+    - name: Self-Test 2 | Verify kernel IP forwarding state
+      ansible.builtin.command: sysctl -n net.ipv4.ip_forward
+      register: wg_final_ip_forward
+      changed_when: false
+
+    - name: Self-Test 3 | Assert WireGuard server interface is up and IP forwarding is enabled
+      ansible.builtin.assert:
+        that:
+          - "wg_server_show.rc == 0"
+          - "wg_server_public_key_resolved in wg_server_show.stdout"
+          - "(is_container_guest | bool) or ((wg_final_ip_forward.stdout | trim) == '1')"
+        fail_msg: "GAGAL: WireGuard Server {{ effective_wg_iface }} atau IP forwarding belum aktif."
+        success_msg: "SUKSES: WireGuard Server ({{ effective_wg_iface }}) aktif di UDP {{ effective_wg_port }}."
+
+    - name: Self-Test Summary | Display WireGuard Server report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[WIREGUARD SERVER REPORT] Host        : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[WIREGUARD SERVER REPORT] Interface   : {{ effective_wg_iface }} ({{ wg_server_cidr }})"
+          - "[WIREGUARD SERVER REPORT] Endpoint    : {{ wg_server_endpoint_resolved }}"
+          - "[WIREGUARD SERVER REPORT] Public Key  : {{ wg_server_public_key_resolved }}"
+          - "[WIREGUARD SERVER REPORT] Peers Count : {{ merged_wireguard_peers | length }}"
+          - "[WIREGUARD SERVER REPORT] Info Saved  : {{ effective_wg_clients_dir }}/server-info.yml"
+          - "[WIREGUARD SERVER REPORT] Firewall    : Dikelola terpusat di playbooks/22-firewall.yml (firewall_open_wireguard)"
+          - "=================================================================="
+
+  handlers:
+    - name: Reload WireGuard sysctl
+      ansible.builtin.command: sysctl -e -p /etc/sysctl.d/95-infra-kit-wireguard.conf
+      changed_when: true

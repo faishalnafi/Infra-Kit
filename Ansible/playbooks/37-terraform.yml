@@ -1,0 +1,310 @@
+---
+- name: Stage 37 | Install & Verify HashiCorp Terraform CLI (Opt-In, All 6 OS Families)
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_tf_version: "{{ terraform_version | default('1.17.3') }}"
+    # auto: repo resmi HashiCorp (Debian/RedHat/SUSE) + apk (Alpine) + binary resmi (Arch/Gentoo)
+    # binary: paksa binary resmi HashiCorp (releases.hashicorp.com) untuk seluruh OS
+    effective_tf_method: "{{ terraform_install_method | default('auto') }}"
+    tf_arch_map:
+      x86_64: "amd64"
+      aarch64: "arm64"
+      armv7l: "arm"
+
+  tasks:
+    # ==================================================================
+    # 1. PENENTUAN ARSITEKTUR & METODE INSTALASI
+    # ==================================================================
+    - name: Determine CPU architecture and effective installation strategy
+      ansible.builtin.set_fact:
+        tf_arch: "{{ tf_arch_map[ansible_architecture] | default('') }}"
+        tf_apt_arch: "{{ 'armhf' if (tf_arch_map[ansible_architecture] | default('')) == 'arm' else (tf_arch_map[ansible_architecture] | default('')) }}"
+        tf_use_binary: "{{ (effective_tf_method == 'binary') or (ansible_os_family in ['Archlinux', 'Gentoo']) }}"
+
+    - name: Assert CPU architecture is supported for Terraform
+      ansible.builtin.assert:
+        that:
+          - "(tf_arch | length) > 0"
+        fail_msg: "GAGAL: Arsitektur CPU '{{ ansible_architecture }}' belum dipetakan untuk Terraform."
+
+    # ==================================================================
+    # 2A. INSTALASI VIA REPO RESMI (DEBIAN / REDHAT / SUSE / ALPINE)
+    # ==================================================================
+    - name: Debian Family | Read /etc/os-release for HashiCorp APT codename
+      ansible.builtin.slurp:
+        src: /etc/os-release
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Debian"
+      register: tf_deb_os_release_raw
+
+    - name: Debian Family | Determine HashiCorp APT codename and arch
+      ansible.builtin.set_fact:
+        tf_deb_codename: >-
+          {{
+            (
+              ((tf_deb_os_release_raw.content | b64decode | regex_findall('(?m)^UBUNTU_CODENAME=(.+)$')) | default([''], true) | first)
+              or ((tf_deb_os_release_raw.content | b64decode | regex_findall('(?m)^VERSION_CODENAME=(.+)$')) | default([''], true) | first)
+              or ansible_distribution_release
+            ) | regex_replace('["\r]', '') | trim
+          }}
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Debian"
+
+    - name: Debian Family | Install APT prerequisites for HashiCorp repository
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Debian"
+
+    - name: Debian Family | Ensure /etc/apt/keyrings directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Debian"
+
+    - name: Debian Family | Check whether /etc/apt/keyrings/hashicorp-archive-keyring.gpg exists
+      ansible.builtin.stat:
+        path: /etc/apt/keyrings/hashicorp-archive-keyring.gpg
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Debian"
+      register: tf_gpg_stat
+
+    - name: Debian Family | Download official HashiCorp GPG key
+      ansible.builtin.get_url:
+        url: "https://apt.releases.hashicorp.com/gpg"
+        dest: /tmp/hashicorp-apt.gpg.key
+        mode: "0644"
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Debian"
+        - not (tf_gpg_stat.stat.exists | default(false))
+
+    - name: Debian Family | Dearmor HashiCorp GPG key into /etc/apt/keyrings/hashicorp-archive-keyring.gpg
+      ansible.builtin.command: gpg --dearmor --yes -o /etc/apt/keyrings/hashicorp-archive-keyring.gpg /tmp/hashicorp-apt.gpg.key
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Debian"
+        - not (tf_gpg_stat.stat.exists | default(false))
+      changed_when: true
+
+    - name: Debian Family | Set permissions on /etc/apt/keyrings/hashicorp-archive-keyring.gpg
+      ansible.builtin.file:
+        path: /etc/apt/keyrings/hashicorp-archive-keyring.gpg
+        owner: root
+        group: root
+        mode: "0644"
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Debian"
+
+    - name: Debian Family | Remove temporary HashiCorp GPG key file
+      ansible.builtin.file:
+        path: /tmp/hashicorp-apt.gpg.key
+        state: absent
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Debian"
+
+    - name: Debian Family | Configure official HashiCorp APT repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/hashicorp.list
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          deb [arch={{ tf_apt_arch }} signed-by=/etc/apt/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com {{ tf_deb_codename }} main
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Debian"
+      register: tf_apt_repo
+
+    - name: Debian Family | Install terraform via apt
+      ansible.builtin.apt:
+        name: terraform
+        state: present
+        update_cache: "{{ tf_apt_repo.changed | default(false) }}"
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Debian"
+
+    - name: RedHat Family | Configure official HashiCorp RPM repository
+      ansible.builtin.get_url:
+        url: "{{ 'https://rpm.releases.hashicorp.com/fedora/hashicorp.repo' if ansible_distribution == 'Fedora' else 'https://rpm.releases.hashicorp.com/RHEL/hashicorp.repo' }}"
+        dest: /etc/yum.repos.d/hashicorp.repo
+        owner: root
+        group: root
+        mode: "0644"
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "RedHat"
+
+    - name: RedHat Family | Install terraform package
+      ansible.builtin.package:
+        name: terraform
+        state: present
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "RedHat"
+
+    - name: SUSE Family | Configure official HashiCorp Zypper repository
+      ansible.builtin.get_url:
+        url: "https://rpm.releases.hashicorp.com/fedora/hashicorp.repo"
+        dest: /etc/zypp/repos.d/hashicorp.repo
+        owner: root
+        group: root
+        mode: "0644"
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Suse"
+
+    - name: SUSE Family | Install terraform via zypper
+      ansible.builtin.shell: |
+        zypper --non-interactive --gpg-auto-import-keys refresh >/dev/null
+        zypper --non-interactive install -y terraform
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Suse"
+      register: suse_tf_install
+      changed_when: "'Nothing to do.' not in suse_tf_install.stdout"
+
+    - name: Alpine Family | Install terraform via apk
+      ansible.builtin.command: apk add --no-cache terraform
+      when:
+        - not (tf_use_binary | bool)
+        - ansible_os_family == "Alpine"
+      register: alpine_tf_install
+      changed_when: "'Installing' in alpine_tf_install.stdout"
+
+    # ==================================================================
+    # 2B. INSTALASI VIA BINARY RESMI HASHICORP (ARCH / GENTOO / PINNED)
+    # ==================================================================
+    - name: Binary Mode | Ensure unzip and ca-certificates prerequisites exist (Debian/RedHat)
+      ansible.builtin.package:
+        name:
+          - unzip
+          - ca-certificates
+        state: present
+      when:
+        - tf_use_binary | bool
+        - ansible_os_family in ["Debian", "RedHat"]
+
+    - name: Binary Mode | Ensure unzip and ca-certificates exist (SUSE)
+      ansible.builtin.command: zypper --non-interactive install -y unzip ca-certificates
+      when:
+        - tf_use_binary | bool
+        - ansible_os_family == "Suse"
+      register: suse_tf_prereq
+      changed_when: "'Nothing to do.' not in suse_tf_prereq.stdout"
+
+    - name: Binary Mode | Ensure unzip and ca-certificates exist (Archlinux)
+      ansible.builtin.command: pacman -Sy --noconfirm --needed unzip ca-certificates
+      when:
+        - tf_use_binary | bool
+        - ansible_os_family == "Archlinux"
+      register: arch_tf_prereq
+      changed_when: "'there is nothing to do' not in arch_tf_prereq.stdout"
+
+    - name: Binary Mode | Ensure unzip and ca-certificates exist (Alpine)
+      ansible.builtin.command: apk add --no-cache unzip ca-certificates
+      when:
+        - tf_use_binary | bool
+        - ansible_os_family == "Alpine"
+      register: alpine_tf_prereq
+      changed_when: "'Installing' in alpine_tf_prereq.stdout"
+
+    - name: Binary Mode | Ensure unzip and ca-certificates exist (Gentoo)
+      ansible.builtin.command: emerge --noreplace app-arch/unzip app-misc/ca-certificates
+      when:
+        - tf_use_binary | bool
+        - ansible_os_family == "Gentoo"
+      register: gentoo_tf_prereq
+      changed_when: "'>>> Installing' in gentoo_tf_prereq.stdout"
+
+    - name: Binary Mode | Check currently installed Terraform version
+      ansible.builtin.shell: /usr/local/bin/terraform version 2>&1
+      when: tf_use_binary | bool
+      register: tf_current_ver
+      failed_when: false
+      changed_when: false
+
+    - name: Binary Mode | Determine whether Terraform binary needs installation or upgrade
+      ansible.builtin.set_fact:
+        tf_needs_install: "{{ (tf_current_ver.rc != 0) or (effective_tf_version not in (tf_current_ver.stdout | default(''))) }}"
+      when: tf_use_binary | bool
+
+    - name: Binary Mode | Download official Terraform release zip and verify SHA256
+      ansible.builtin.get_url:
+        url: "https://releases.hashicorp.com/terraform/{{ effective_tf_version }}/terraform_{{ effective_tf_version }}_linux_{{ tf_arch }}.zip"
+        dest: "/tmp/terraform_{{ effective_tf_version }}.zip"
+        checksum: "sha256:https://releases.hashicorp.com/terraform/{{ effective_tf_version }}/terraform_{{ effective_tf_version }}_SHA256SUMS"
+        mode: "0644"
+      when:
+        - tf_use_binary | bool
+        - tf_needs_install | bool
+
+    - name: Binary Mode | Extract Terraform binary into /usr/local/bin
+      ansible.builtin.unarchive:
+        src: "/tmp/terraform_{{ effective_tf_version }}.zip"
+        dest: /usr/local/bin
+        remote_src: true
+        mode: "0755"
+      when:
+        - tf_use_binary | bool
+        - tf_needs_install | bool
+
+    - name: Binary Mode | Clean up temporary Terraform archive
+      ansible.builtin.file:
+        path: "/tmp/terraform_{{ effective_tf_version }}.zip"
+        state: absent
+      when: tf_use_binary | bool
+
+    # ==================================================================
+    # 3. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Self-Test 1 | Locate terraform binary on PATH
+      ansible.builtin.command: which terraform
+      register: tf_bin_path
+      changed_when: false
+
+    - name: Self-Test 2 | Verify terraform version output
+      ansible.builtin.command: terraform version -json
+      register: tf_ver_json_cmd
+      changed_when: false
+
+    - name: Self-Test 3 | Assert Terraform binary runs and returns valid version JSON
+      ansible.builtin.assert:
+        that:
+          - "tf_bin_path.rc == 0"
+          - "tf_ver_json_cmd.rc == 0"
+          - "((tf_ver_json_cmd.stdout if ((tf_ver_json_cmd.stdout | default('') | trim).startswith('{')) else '{}') | from_json).get('terraform_version', '') | length > 0"
+        fail_msg: "GAGAL: Terraform tidak ditemukan atau gagal menjalankan terraform version."
+        success_msg: "SUKSES: Terraform CLI aktif dan terverifikasi."
+
+    - name: Self-Test Summary | Display Terraform report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[TERRAFORM REPORT] Host    : {{ inventory_hostname }} ({{ ansible_distribution }} / {{ ansible_os_family }})"
+          - "[TERRAFORM REPORT] Method  : {{ 'Official Release Binary (' ~ tf_arch ~ ')' if (tf_use_binary | bool) else 'Official Package Repository' }}"
+          - "[TERRAFORM REPORT] Path    : {{ tf_bin_path.stdout | trim }}"
+          - "[TERRAFORM REPORT] Version : v{{ ((tf_ver_json_cmd.stdout if ((tf_ver_json_cmd.stdout | default('') | trim).startswith('{')) else '{}') | from_json).get('terraform_version', 'unknown') }}"
+          - "=================================================================="
