@@ -8,12 +8,12 @@ Reusable Infrastructure as Code (IaC) templates, modular Ansible playbooks, cont
 ```text
 Infra-Kit/
 ├── AI-Infra/                         # Blueprint infrastruktur AI/LLM & inference stack
-├── Ansible/                          # Playbook automasi server Linux modular (Stage 1 s.d. Stage 40)
+├── Ansible/                          # Playbook automasi server Linux modular (Stage 1 s.d. Stage 44)
 │   ├── ansible.cfg                   # Konfigurasi global Ansible (inventory, YAML output, timer)
 │   ├── inventory.ini.example         # Template daftar host, grup, & kredensial SSH
 │   ├── group_vars/all.yml            # Pengaturan variabel default bersama
 │   ├── wireguard-clients/            # Template & penyimpanan hasil konfigurasi WireGuard client
-│   ├── site.yml                      # Master playbook (orkestrasi Stage 1–26 & Opt-in 27–40)
+│   ├── site.yml                      # Master playbook (orkestrasi Stage 1–26 & Opt-in 27–44)
 │   └── playbooks/                    # Playbook modular (1 playbook = 1 perintah)
 ├── Architecture/                     # Diagram topologi, ADR, & desain sistem
 ├── Databases/                        # Konfigurasi, tuning, & blueprint backup database
@@ -78,7 +78,7 @@ Seluruh playbook mendukung init system **`systemd`** dan **`OpenRC`** lintas 6 f
 | 25 | `playbooks/25-lock-unauthorized-users.yml` | Kunci `root` & user interaktif di luar whitelist | `security`, `lock-users` |
 | 26 | `playbooks/26-ssh-hardening.yml` | Hardening CIS SSH & migrasi aman port `22` → `20022` | `security`, `ssh` |
 
-### B. Modul Workload, Panel, VPN, IaC & Branding Opt-In (Tag `never`: Stage 27–40)
+### B. Modul Workload, Panel, VPN, IaC, Branding & Utilitas Opt-In (Tag `never`: Stage 27–44)
 
 Hanya berjalan bila dipanggil langsung atau memakai `--tags`:
 
@@ -98,6 +98,10 @@ Hanya berjalan bila dipanggil langsung atau memakai `--tags`:
 | 38 | `playbooks/38-terraform.yml` | Pasang HashiCorp Terraform CLI (repo resmi / binary terverifikasi SHA256) | `never`, `terraform` |
 | 39 | `playbooks/39-motd-dashboard.yml` | Pasang Dynamic MOTD / System Dashboard kustom (`LintasAsia Group`) | `never`, `motd`, `branding` |
 | 40 | `playbooks/40-login-banner.yml` | Pasang Pre-Login SSH (`/etc/issue.net`) & Console (`/etc/issue`) Banner (`LintasAsia Group`) | `never`, `login-banner`, `branding` |
+| 41 | `playbooks/41-neofetch.yml` | Pasang `neofetch` atau fallback otomatis (`fastfetch` / `screenfetch` + CLI shim) | `never`, `neofetch` |
+| 42 | `playbooks/42-gitlab-swarm.yml` | Deploy GitLab Server (`ce`/`ee`) sebagai stack Docker Swarm + `/dev/shm` tmpfs | `never`, `gitlab-swarm`, `gitlab` |
+| 43 | `playbooks/43-gitlab-omnibus.yml` | Pasang & konfigurasi GitLab Omnibus (`ce`/`ee`) langsung di OS + `gitlab-sshd` | `never`, `gitlab-os`, `gitlab` |
+| 44 | `playbooks/44-kubernetes.yml` | Pasang `containerd` + `kubeadm`/`kubelet`/`kubectl` & inisialisasi cluster (+ Flannel/Calico CNI) | `never`, `kubernetes`, `k8s` |
 
 ---
 
@@ -121,12 +125,17 @@ Nilai default aman sudah disiapkan di `Ansible/group_vars/all.yml` dan dapat diu
 - **Mesh & VPN (`34`–`36`):** `tailscale_auth_key` (opsional, untuk join otomatis tanpa login interaktif), `wireguard_interface` (`wg0`), `wireguard_port` (`51820`), `wireguard_subnet` (`10.8.0.0/24`), `wireguard_client_allowed_ips`, `wireguard_client_dns`. Template dan hasil file `.conf` client tersimpan di `Ansible/wireguard-clients/` (lihat `Ansible/wireguard-clients/clients.yml.example`).
 - **IaC Control Node (`37`–`38`):** `terraform_version` (`1.17.3`), `terraform_install_method` (`auto` | `binary`).
 - **Dynamic MOTD & Pre-Login Banner (`39`–`40`):** `motd_brand_title` / `login_banner_brand` (`LintasAsia Group`), `motd_dashboard_subtitle` (`System Dashboard`), `motd_disable_default_scripts` (`true` — menonaktifkan & mem-backup MOTD lama/vendor di `/var/backups/infra-kit-motd/`), `motd_links`, `login_banner_docs_url`, `login_banner_support_url`, `login_banner_infra_url`.
+- **System Info Fetcher (`41`):** `neofetch_install_method` (`auto` | `binary`), `neofetch_preferred_order` (`[neofetch, fastfetch, screenfetch]`), `neofetch_create_cli_shim` (`true`), `neofetch_fastfetch_fallback_version` (`2.73.1`).
+- **GitLab Server (`42`–`43`):** `gitlab_edition` (`ce` | `ee`), `gitlab_image_tag` (`latest`), `gitlab_external_url`, `gitlab_http_port` (`8929` Swarm), `gitlab_omnibus_http_port` (`80` OS), `gitlab_ssh_port` (`2224` Git SSH), `gitlab_swarm_bind_host` (`127.0.0.1`), `gitlab_shm_size` (`2g`), `gitlab_initial_root_password` *(opsional via `-e`/Vault)*.
+- **Kubernetes Cluster (`44`):** `kubernetes_minor_version` (`v1.32`), `kubernetes_pod_network_cidr` (`10.244.0.0/16`), `kubernetes_service_cidr` (`10.96.0.0/12`), `kubernetes_cni_plugin` (`flannel` | `calico` | `none`), `kubernetes_calico_version` (`v3.28.0`), `kubernetes_disable_swap` (`true`), `kubernetes_allow_control_plane_scheduling` (`true`). Guna multi-node, atur grup opsional `[k8s_masters]` & `[k8s_workers]` di `inventory.ini`.
 - **Port Firewall Terpusat (`23-firewall.yml`):** secara default hanya membuka port SSH (`20022`). Aktifkan sesuai kebutuhan layanan:
   - `firewall_enable_web_ports: true` (port `80`, `443`)
   - `firewall_open_prometheus: true` (`9090`), `firewall_open_node_exporter: true` (`9100`), `firewall_open_grafana: true` (`3000`)
   - `firewall_open_docker_swarm: true` (`2377/tcp`, `7946/tcp+udp`, `4789/udp`)
   - `firewall_open_portainer: true` (`9443`), `firewall_open_npm_admin: true` (`81`), `firewall_open_dokploy: true` (`3000`), `firewall_open_aapanel: true` (`7800`), `firewall_open_cyberpanel: true` (`7080`, `8090`)
   - `firewall_open_tailscale: true` (`41641/udp`), `firewall_open_wireguard: true` (`51820/udp`)
+  - `firewall_open_gitlab: true` (HTTP GitLab Swarm/OS & `443`), `firewall_open_gitlab_ssh: true` (`2224/tcp` Git SSH)
+  - `firewall_open_kubernetes: true` (`6443`, `2379`–`2380`, `10250`, `10257`, `10259/tcp` & `8472/udp` Flannel) + `firewall_open_kubernetes_nodeport: true` (`30000`–`32767/tcp`)
   - `firewall_extra_tcp_ports` / `firewall_extra_udp_ports` untuk port kustom tambahan.
 
 ### 3. Menjalankan Seluruh Baseline Sekaligus (`site.yml`)
@@ -179,6 +188,10 @@ ansible-playbook playbooks/37-ansible.yml
 ansible-playbook playbooks/38-terraform.yml
 ansible-playbook playbooks/39-motd-dashboard.yml
 ansible-playbook playbooks/40-login-banner.yml
+ansible-playbook playbooks/41-neofetch.yml
+ansible-playbook playbooks/42-gitlab-swarm.yml -e "gitlab_external_url=https://gitlab.example.com"
+ansible-playbook playbooks/43-gitlab-omnibus.yml -e "gitlab_external_url=https://gitlab.example.com"
+ansible-playbook playbooks/44-kubernetes.yml
 
 # Atau panggil opt-in melalui site.yml
 ansible-playbook site.yml --tags docker,docker-swarm,portainer
@@ -190,17 +203,22 @@ ansible-playbook site.yml --tags tailscale
 ansible-playbook site.yml --tags wireguard-server,wireguard-clients
 ansible-playbook site.yml --tags ansible,terraform
 ansible-playbook site.yml --tags branding
+ansible-playbook site.yml --tags neofetch
+ansible-playbook site.yml --tags gitlab-swarm
+ansible-playbook site.yml --tags gitlab-os
+ansible-playbook site.yml --tags kubernetes
 ```
 
 ### 5. Mengakses Layanan Web Internal (SSH Tunnel)
 Secara default, UI observabilitas dan manajemen container hanya *bind* ke `127.0.0.1`. Buka tunnel SSH dari mesin lokal:
 
 ```bash
-ssh -p 20022 -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 -L 9443:127.0.0.1:9443 -L 81:127.0.0.1:81 nafi@<SERVER_IP>
+ssh -p 20022 -L 3000:127.0.0.1:3000 -L 8929:127.0.0.1:8929 -L 9090:127.0.0.1:9090 -L 9443:127.0.0.1:9443 -L 81:127.0.0.1:81 nafi@<SERVER_IP>
 ```
 
 Akses melalui browser lokal:
 - **Grafana / Dokploy:** `http://127.0.0.1:3000`
+- **GitLab (Docker Swarm default):** `http://127.0.0.1:8929`
 - **Prometheus:** `http://127.0.0.1:9090`
 - **Portainer CE:** `https://127.0.0.1:9443`
 - **Nginx Proxy Manager (Admin UI):** `http://127.0.0.1:81`
