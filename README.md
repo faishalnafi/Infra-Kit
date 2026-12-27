@@ -8,12 +8,12 @@ Reusable Infrastructure as Code (IaC) templates, modular Ansible playbooks, cont
 ```text
 Infra-Kit/
 ├── AI-Infra/                         # Blueprint infrastruktur AI/LLM & inference stack
-├── Ansible/                          # Playbook automasi server Linux modular (Stage 1 s.d. Stage 37)
+├── Ansible/                          # Playbook automasi server Linux modular (Stage 1 s.d. Stage 38)
 │   ├── ansible.cfg                   # Konfigurasi global Ansible (inventory, YAML output, timer)
 │   ├── inventory.ini.example         # Template daftar host, grup, & kredensial SSH
 │   ├── group_vars/all.yml            # Pengaturan variabel default bersama
 │   ├── wireguard-clients/            # Template & penyimpanan hasil konfigurasi WireGuard client
-│   ├── site.yml                      # Master playbook (orkestrasi Stage 1–25 & Opt-in 26–37)
+│   ├── site.yml                      # Master playbook (orkestrasi Stage 1–26 & Opt-in 27–38)
 │   └── playbooks/                    # Playbook modular (1 playbook = 1 perintah)
 ├── Architecture/                     # Diagram topologi, ADR, & desain sistem
 ├── Databases/                        # Konfigurasi, tuning, & blueprint backup database
@@ -47,7 +47,7 @@ Seluruh playbook mendukung init system **`systemd`** dan **`OpenRC`** lintas 6 f
 
 ## Ringkasan Daftar Playbook Ansible
 
-### A. Tahap Baseline, Observabilitas & Keamanan (`site.yml` default: Stage 1–25)
+### A. Tahap Baseline, Observabilitas & Keamanan (`site.yml` default: Stage 1–26)
 
 | Stage | Playbook | Ringkasan Fungsi | Tag |
 | :---: | :--- | :--- | :--- |
@@ -57,44 +57,45 @@ Seluruh playbook mendukung init system **`systemd`** dan **`OpenRC`** lintas 6 f
 | 4 | `playbooks/04-set-timezone.yml` | Atur zona waktu sistem ke WIB (`Asia/Jakarta`) | `baseline`, `timezone` |
 | 5 | `playbooks/05-ntp-chrony.yml` | Sinkronisasi waktu NTP dengan Chrony | `baseline`, `ntp`, `chrony` |
 | 6 | `playbooks/06-set-hostname.yml` | Atur hostname OS & `/etc/hosts` *(opsional di `site.yml`)* | `baseline`, `hostname` |
-| 7 | `playbooks/07-create-sudo-user.yml` | Buat user admin (`nafi`), hak `sudo`/`wheel`, & SSH key | `baseline`, `users`, `sudo` |
-| 8 | `playbooks/08-install-monitoring-tools.yml` | Pasang 7 CLI tools (`htop`, `ncdu`, `iotop`, `nethogs`, `sysstat`, `btop`, `duf`) + aktifkan `sysstat` | `tools`, `sysstat` |
-| 9 | `playbooks/09-kernel-bbr.yml` | Aktifkan modul kernel `tcp_bbr` & TCP BBR | `kernel`, `bbr` |
-| 10 | `playbooks/10-kernel-sysctl-hardening.yml` | Hardening kernel & network stack (`sysctl`) | `kernel`, `sysctl`, `security` |
-| 11 | `playbooks/11-swapfile.yml` | Buat & aktifkan emergency `/swapfile` (2 GB) | `storage`, `swap` |
-| 12 | `playbooks/12-vm-memory-sysctl.yml` | Tuning VM memory (`vm.swappiness`, `vm.vfs_cache_pressure`) | `kernel`, `memory` |
-| 13 | `playbooks/13-journald-limits.yml` | Batasi ukuran & retensi log `systemd-journald` | `logging`, `journald` |
-| 14 | `playbooks/14-logrotate.yml` | Pasang & aktifkan `logrotate` beserta kompresi | `logging`, `logrotate` |
-| 15 | `playbooks/15-ulimit-nofile.yml` | Atur batas open files (`nofile` 65535 & `fs.file-max`) | `kernel`, `ulimit` |
-| 16 | `playbooks/16-qemu-guest-agent.yml` | Pasang & aktifkan QEMU Guest Agent (khusus VM KVM/QEMU) | `virtualization`, `qemu-guest-agent` |
-| 17 | `playbooks/17-node-exporter.yml` | Pasang Prometheus Node Exporter di seluruh target host | `monitoring`, `node-exporter` |
-| 18 | `playbooks/18-prometheus.yml` | Pasang Prometheus Server 3.x *(host `[monitoring]` / semua bila kosong)* | `monitoring`, `prometheus` |
-| 19 | `playbooks/19-grafana.yml` | Pasang Grafana OSS + datasource Prometheus *(host `[monitoring]` / semua)* | `monitoring`, `grafana` |
-| 20 | `playbooks/20-auditd.yml` | Pasang `auditd` dengan CIS audit rules & rotasi log 50 MB | `security`, `auditd` |
-| 21 | `playbooks/21-mac-security.yml` | Tegakkan Mandatory Access Control (SELinux / AppArmor) | `security`, `mac` |
-| 22 | `playbooks/22-firewall.yml` | Konfigurasi host firewall terpusat *default-deny* (`ufw`/`firewalld`/`nftables`) | `security`, `firewall` |
-| 23 | `playbooks/23-fail2ban.yml` | Pasang & aktifkan proteksi brute-force Fail2ban | `security`, `fail2ban` |
-| 24 | `playbooks/24-lock-unauthorized-users.yml` | Kunci `root` & user interaktif di luar whitelist | `security`, `lock-users` |
-| 25 | `playbooks/25-ssh-hardening.yml` | Hardening CIS SSH & migrasi aman port `22` → `20022` | `security`, `ssh` |
+| 7 | `playbooks/07-create-sudo-user.yml` | Buat user admin (`nafi`) & hak `sudo`/`wheel` | `baseline`, `users`, `sudo` |
+| 8 | `playbooks/08-add-ssh-key.yml` | Tambahkan & verifikasi SSH public key user *(opsional jika belum diisi di `site.yml`)* | `baseline`, `ssh-key` |
+| 9 | `playbooks/09-install-monitoring-tools.yml` | Pasang 7 CLI tools (`htop`, `ncdu`, `iotop`, `nethogs`, `sysstat`, `btop`, `duf`) + aktifkan `sysstat` | `tools`, `sysstat` |
+| 10 | `playbooks/10-kernel-bbr.yml` | Aktifkan modul kernel `tcp_bbr` & TCP BBR | `kernel`, `bbr` |
+| 11 | `playbooks/11-kernel-sysctl-hardening.yml` | Hardening kernel & network stack (`sysctl`) | `kernel`, `sysctl`, `security` |
+| 12 | `playbooks/12-swapfile.yml` | Buat & aktifkan emergency `/swapfile` (2 GB) | `storage`, `swap` |
+| 13 | `playbooks/13-vm-memory-sysctl.yml` | Tuning VM memory (`vm.swappiness`, `vm.vfs_cache_pressure`) | `kernel`, `memory` |
+| 14 | `playbooks/14-journald-limits.yml` | Batasi ukuran & retensi log `systemd-journald` | `logging`, `journald` |
+| 15 | `playbooks/15-logrotate.yml` | Pasang & aktifkan `logrotate` beserta kompresi | `logging`, `logrotate` |
+| 16 | `playbooks/16-ulimit-nofile.yml` | Atur batas open files (`nofile` 65535 & `fs.file-max`) | `kernel`, `ulimit` |
+| 17 | `playbooks/17-qemu-guest-agent.yml` | Pasang & aktifkan QEMU Guest Agent (khusus VM KVM/QEMU) | `virtualization`, `qemu-guest-agent` |
+| 18 | `playbooks/18-node-exporter.yml` | Pasang Prometheus Node Exporter di seluruh target host | `monitoring`, `node-exporter` |
+| 19 | `playbooks/19-prometheus.yml` | Pasang Prometheus Server 3.x *(host `[monitoring]` / semua bila kosong)* | `monitoring`, `prometheus` |
+| 20 | `playbooks/20-grafana.yml` | Pasang Grafana OSS + datasource Prometheus *(host `[monitoring]` / semua)* | `monitoring`, `grafana` |
+| 21 | `playbooks/21-auditd.yml` | Pasang `auditd` dengan CIS audit rules & rotasi log 50 MB | `security`, `auditd` |
+| 22 | `playbooks/22-mac-security.yml` | Tegakkan Mandatory Access Control (SELinux / AppArmor) | `security`, `mac` |
+| 23 | `playbooks/23-firewall.yml` | Konfigurasi host firewall terpusat *default-deny* (`ufw`/`firewalld`/`nftables`) | `security`, `firewall` |
+| 24 | `playbooks/24-fail2ban.yml` | Pasang & aktifkan proteksi brute-force Fail2ban | `security`, `fail2ban` |
+| 25 | `playbooks/25-lock-unauthorized-users.yml` | Kunci `root` & user interaktif di luar whitelist | `security`, `lock-users` |
+| 26 | `playbooks/26-ssh-hardening.yml` | Hardening CIS SSH & migrasi aman port `22` → `20022` | `security`, `ssh` |
 
-### B. Modul Workload, Panel, VPN & IaC Opt-In (Tag `never`: Stage 26–37)
+### B. Modul Workload, Panel, VPN & IaC Opt-In (Tag `never`: Stage 27–38)
 
 Hanya berjalan bila dipanggil langsung atau memakai `--tags`:
 
 | Stage | Playbook | Ringkasan Fungsi | Tag |
 | :---: | :--- | :--- | :--- |
-| 26 | `playbooks/26-docker.yml` | Pasang Docker Engine, Compose v2, Buildx, & rotasi log | `never`, `docker` |
-| 27 | `playbooks/27-docker-swarm.yml` | Inisialisasi & gabungkan cluster Docker Swarm | `never`, `docker-swarm` |
-| 28 | `playbooks/28-portainer.yml` | Pasang Portainer CE (otomatis mode Standalone / Swarm) | `never`, `portainer` |
-| 29 | `playbooks/29-nginx-proxy-manager.yml` | Pasang Nginx Proxy Manager (Docker Compose) | `never`, `nginx-proxy-manager` |
-| 30 | `playbooks/30-dokploy.yml` | Pasang Dokploy PaaS (Debian/RedHat `x86_64`/`arm64`) | `never`, `dokploy` |
-| 31 | `playbooks/31-aapanel.yml` | Pasang aaPanel unattended (VPS bersih, OS resmi) | `never`, `aapanel` |
-| 32 | `playbooks/32-cyberpanel.yml` | Pasang CyberPanel OpenLiteSpeed unattended (VPS bersih, OS resmi) | `never`, `cyberpanel` |
-| 33 | `playbooks/33-tailscale.yml` | Pasang Tailscale Mesh VPN (repo resmi, opsional auth key) | `never`, `tailscale` |
-| 34 | `playbooks/34-wireguard-server.yml` | Pasang WireGuard VPN Server + NAT & simpan info endpoint | `never`, `wireguard-server` |
-| 35 | `playbooks/35-wireguard-clients.yml` | Pasang WireGuard Clients, simpan `.conf` ke `wireguard-clients/`, & auto-connect | `never`, `wireguard-clients` |
-| 36 | `playbooks/36-ansible.yml` | Pasang Ansible + Python3 (+ Git/sshpass) | `never`, `ansible` |
-| 37 | `playbooks/37-terraform.yml` | Pasang HashiCorp Terraform CLI (repo resmi / binary terverifikasi SHA256) | `never`, `terraform` |
+| 27 | `playbooks/27-docker.yml` | Pasang Docker Engine, Compose v2, Buildx, & rotasi log | `never`, `docker` |
+| 28 | `playbooks/28-docker-swarm.yml` | Inisialisasi & gabungkan cluster Docker Swarm | `never`, `docker-swarm` |
+| 29 | `playbooks/29-portainer.yml` | Pasang Portainer CE (otomatis mode Standalone / Swarm) | `never`, `portainer` |
+| 30 | `playbooks/30-nginx-proxy-manager.yml` | Pasang Nginx Proxy Manager (Docker Compose) | `never`, `nginx-proxy-manager` |
+| 31 | `playbooks/31-dokploy.yml` | Pasang Dokploy PaaS (Debian/RedHat `x86_64`/`arm64`) | `never`, `dokploy` |
+| 32 | `playbooks/32-aapanel.yml` | Pasang aaPanel unattended (VPS bersih, OS resmi) | `never`, `aapanel` |
+| 33 | `playbooks/33-cyberpanel.yml` | Pasang CyberPanel OpenLiteSpeed unattended (VPS bersih, OS resmi) | `never`, `cyberpanel` |
+| 34 | `playbooks/34-tailscale.yml` | Pasang Tailscale Mesh VPN (repo resmi, opsional auth key) | `never`, `tailscale` |
+| 35 | `playbooks/35-wireguard-server.yml` | Pasang WireGuard VPN Server + NAT & simpan info endpoint | `never`, `wireguard-server` |
+| 36 | `playbooks/36-wireguard-clients.yml` | Pasang WireGuard Clients, simpan `.conf` ke `wireguard-clients/`, & auto-connect | `never`, `wireguard-clients` |
+| 37 | `playbooks/37-ansible.yml` | Pasang Ansible + Python3 (+ Git/sshpass) | `never`, `ansible` |
+| 38 | `playbooks/38-terraform.yml` | Pasang HashiCorp Terraform CLI (repo resmi / binary terverifikasi SHA256) | `never`, `terraform` |
 
 ---
 
@@ -113,11 +114,11 @@ cp inventory.ini.example inventory.ini
 
 ### 2. Pengaturan Variabel Utama (`Ansible/group_vars/all.yml`)
 Nilai default aman sudah disiapkan di `Ansible/group_vars/all.yml` dan dapat diubah di file tersebut atau di-override saat runtime dengan `-e`:
-- **Akun & SSH:** `primary_user` (`nafi`), `primary_user_password` (**wajib diisi saat eksekusi** via `-e` atau Ansible Vault), `primary_user_ssh_pubkey`, `allowed_login_users`, `ssh_target_port` (`20022`).
+- **Akun & SSH (`07`–`08` & `26`):** `primary_user` (`nafi`), `primary_user_password` (**wajib diisi saat eksekusi** via `-e` atau Ansible Vault), `primary_user_ssh_pubkey` / `ssh_public_key` / `ssh_public_keys`, `ssh_public_key_file` / `ssh_public_key_files`, `ssh_key_user` (default `primary_user`), `ssh_key_exclusive` (`false`), `allowed_login_users`, `ssh_target_port` (`20022`).
 - **Hostname pada `site.yml`:** `site_manage_hostname: false` (ubah ke `true` jika ingin `site.yml` ikut menyamakan hostname VPS).
-- **Mesh & VPN (`33`–`35`):** `tailscale_auth_key` (opsional, untuk join otomatis tanpa login interaktif), `wireguard_interface` (`wg0`), `wireguard_port` (`51820`), `wireguard_subnet` (`10.8.0.0/24`), `wireguard_client_allowed_ips`, `wireguard_client_dns`. Template dan hasil file `.conf` client tersimpan di `Ansible/wireguard-clients/` (lihat `Ansible/wireguard-clients/clients.yml.example`).
-- **IaC Control Node (`36`–`37`):** `terraform_version` (`1.17.3`), `terraform_install_method` (`auto` | `binary`).
-- **Port Firewall Terpusat (`22-firewall.yml`):** secara default hanya membuka port SSH (`20022`). Aktifkan sesuai kebutuhan layanan:
+- **Mesh & VPN (`34`–`36`):** `tailscale_auth_key` (opsional, untuk join otomatis tanpa login interaktif), `wireguard_interface` (`wg0`), `wireguard_port` (`51820`), `wireguard_subnet` (`10.8.0.0/24`), `wireguard_client_allowed_ips`, `wireguard_client_dns`. Template dan hasil file `.conf` client tersimpan di `Ansible/wireguard-clients/` (lihat `Ansible/wireguard-clients/clients.yml.example`).
+- **IaC Control Node (`37`–`38`):** `terraform_version` (`1.17.3`), `terraform_install_method` (`auto` | `binary`).
+- **Port Firewall Terpusat (`23-firewall.yml`):** secara default hanya membuka port SSH (`20022`). Aktifkan sesuai kebutuhan layanan:
   - `firewall_enable_web_ports: true` (port `80`, `443`)
   - `firewall_open_prometheus: true` (`9090`), `firewall_open_node_exporter: true` (`9100`), `firewall_open_grafana: true` (`3000`)
   - `firewall_open_docker_swarm: true` (`2377/tcp`, `7946/tcp+udp`, `4789/udp`)
@@ -138,9 +139,9 @@ ansible-playbook site.yml -e @secrets.yml --ask-vault-pass
 ansible-playbook site.yml -e "primary_user_password=<PASSWORD_KUAT> firewall_enable_web_ports=true site_manage_hostname=true"
 ```
 
-> **Catatan setelah Stage 25 selesai:**
+> **Catatan setelah Stage 26 selesai:**
 > 1. Port SSH berubah dari `22` ke `20022` dan hanya user pada `allowed_login_users` (`nafi`, dll.) yang dapat login SSH. Perbarui `ansible_port=20022` dan `ansible_user=nafi` di `inventory.ini` untuk eksekusi berikutnya.
-> 2. Bila `22-firewall.yml` dijalankan sebelum migrasi SSH, jalankan ulang `ansible-playbook playbooks/22-firewall.yml` (serta `playbooks/24-lock-unauthorized-users.yml` jika bootstrap awal memakai user non-root seperti `ubuntu`) setelah beralih ke `ansible_port=20022` dan `ansible_user=nafi` untuk membersihkan sisa aturan port `22` dan mengunci akun bootstrap.
+> 2. Bila `23-firewall.yml` dijalankan sebelum migrasi SSH, jalankan ulang `ansible-playbook playbooks/23-firewall.yml` (serta `playbooks/25-lock-unauthorized-users.yml` jika bootstrap awal memakai user non-root seperti `ubuntu`) setelah beralih ke `ansible_port=20022` dan `ansible_user=nafi` untuk membersihkan sisa aturan port `22` dan mengunci akun bootstrap.
 
 ### 4. Menjalankan Playbook Mandiri atau Berdasarkan Tag
 
@@ -150,8 +151,10 @@ ansible-playbook playbooks/01-update-linux.yml --check
 ansible-playbook playbooks/04-set-timezone.yml
 ansible-playbook playbooks/06-set-hostname.yml
 ansible-playbook playbooks/07-create-sudo-user.yml -e "primary_user_password=<PASSWORD_KUAT>"
-ansible-playbook playbooks/08-install-monitoring-tools.yml
-ansible-playbook playbooks/22-firewall.yml -e "firewall_enable_web_ports=true"
+ansible-playbook playbooks/08-add-ssh-key.yml -e "ssh_public_key_file=~/.ssh/id_ed25519.pub"
+ansible-playbook playbooks/08-add-ssh-key.yml -e "ssh_key_user=nafi ssh_public_key='ssh-ed25519 AAAA...'"
+ansible-playbook playbooks/09-install-monitoring-tools.yml
+ansible-playbook playbooks/23-firewall.yml -e "firewall_enable_web_ports=true"
 
 # Menjalankan kelompok modul melalui site.yml
 ansible-playbook site.yml --tags monitoring
@@ -159,18 +162,18 @@ ansible-playbook site.yml --tags security
 ansible-playbook site.yml --skip-tags monitoring
 
 # Menjalankan modul opt-in (container, control panel, & VPN)
-ansible-playbook playbooks/26-docker.yml
-ansible-playbook playbooks/27-docker-swarm.yml
-ansible-playbook playbooks/28-portainer.yml
-ansible-playbook playbooks/29-nginx-proxy-manager.yml
-ansible-playbook playbooks/30-dokploy.yml
-ansible-playbook playbooks/31-aapanel.yml
-ansible-playbook playbooks/32-cyberpanel.yml
-ansible-playbook playbooks/33-tailscale.yml -e "tailscale_auth_key=<TS_AUTH_KEY>"
-ansible-playbook playbooks/34-wireguard-server.yml -l wireguard_server
-ansible-playbook playbooks/35-wireguard-clients.yml -l wireguard_clients
-ansible-playbook playbooks/36-ansible.yml
-ansible-playbook playbooks/37-terraform.yml
+ansible-playbook playbooks/27-docker.yml
+ansible-playbook playbooks/28-docker-swarm.yml
+ansible-playbook playbooks/29-portainer.yml
+ansible-playbook playbooks/30-nginx-proxy-manager.yml
+ansible-playbook playbooks/31-dokploy.yml
+ansible-playbook playbooks/32-aapanel.yml
+ansible-playbook playbooks/33-cyberpanel.yml
+ansible-playbook playbooks/34-tailscale.yml -e "tailscale_auth_key=<TS_AUTH_KEY>"
+ansible-playbook playbooks/35-wireguard-server.yml -l wireguard_server
+ansible-playbook playbooks/36-wireguard-clients.yml -l wireguard_clients
+ansible-playbook playbooks/37-ansible.yml
+ansible-playbook playbooks/38-terraform.yml
 
 # Atau panggil opt-in melalui site.yml
 ansible-playbook site.yml --tags docker,docker-swarm,portainer
