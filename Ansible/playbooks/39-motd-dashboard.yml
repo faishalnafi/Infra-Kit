@@ -16,6 +16,7 @@
           {'label': 'Infra', 'url': 'https://faishalnafi.com'}
         ], true)
       }}
+    motd_backup_root: "/var/backups/infra-kit-motd"
 
   tasks:
     # ==================================================================
@@ -29,16 +30,31 @@
           - "effective_motd_links is sequence"
         fail_msg: "GAGAL: motd_brand_title, motd_dashboard_subtitle, dan motd_links wajib valid."
 
-    - name: Check whether /etc/update-motd.d directory exists
+    - name: Inspect OS MOTD directories (/etc/update-motd.d and /etc/motd.d)
       ansible.builtin.stat:
-        path: /etc/update-motd.d
-      register: update_motd_dir_stat
+        path: "{{ item }}"
+      loop:
+        - /etc/update-motd.d
+        - /etc/motd.d
+        - /run/motd.d
+        - /usr/lib/motd.d
+      register: motd_dirs_stat
+
+    - name: Check whether sshd has UsePAM active
+      ansible.builtin.shell: |
+        if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
+          SSHD_BIN=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
+          "$SSHD_BIN" -T 2>/dev/null | awk '/^usepam /{print $2; exit}'
+        fi
+      register: sshd_usepam_detect
+      changed_when: false
+      check_mode: false
 
     - name: Check whether PAM sshd uses dynamic motd (/run/motd.dynamic)
       ansible.builtin.shell: |
-        if [ -f /etc/pam.d/sshd ] && grep -qE 'pam_motd\.so.*(/run/motd\.dynamic|update-motd)' /etc/pam.d/sshd 2>/dev/null; then
+        if [ -f /etc/pam.d/sshd ] && grep -qE '^\s*session\s+.*pam_motd\.so.*(/run/motd\.dynamic|update-motd)' /etc/pam.d/sshd 2>/dev/null; then
           echo "dynamic_pam"
-        elif [ -f /etc/pam.d/login ] && grep -qE 'pam_motd\.so.*(/run/motd\.dynamic|update-motd)' /etc/pam.d/login 2>/dev/null; then
+        elif [ -f /etc/pam.d/login ] && grep -qE '^\s*session\s+.*pam_motd\.so.*(/run/motd\.dynamic|update-motd)' /etc/pam.d/login 2>/dev/null; then
           echo "dynamic_pam"
         else
           echo "profile_hook"
@@ -49,7 +65,17 @@
 
     - name: Determine active dynamic MOTD integration mode for this OS
       ansible.builtin.set_fact:
-        motd_use_update_motd: "{{ (ansible_os_family == 'Debian') and (update_motd_dir_stat.stat.exists | default(false)) and ((motd_mechanism_detect.stdout | trim) == 'dynamic_pam') }}"
+        has_update_motd_dir: "{{ motd_dirs_stat.results[0].stat.exists | default(false) }}"
+        has_motd_d_dir: "{{ motd_dirs_stat.results[1].stat.exists | default(false) }}"
+        has_run_motd_d_dir: "{{ motd_dirs_stat.results[2].stat.exists | default(false) }}"
+        has_usr_motd_d_dir: "{{ motd_dirs_stat.results[3].stat.exists | default(false) }}"
+        motd_use_update_motd: >-
+          {{
+            (ansible_os_family == 'Debian') and
+            (motd_dirs_stat.results[0].stat.exists | default(false)) and
+            ((motd_mechanism_detect.stdout | trim) == 'dynamic_pam') and
+            ((sshd_usepam_detect.stdout | default('yes', true) | trim) != 'no')
+          }}
 
     # ==================================================================
     # 2. PASANG SCRIPT GENERATOR SYSTEM DASHBOARD (/usr/local/bin/infra-kit-motd)
@@ -65,6 +91,7 @@
           # Managed by Ansible (Infra-Kit Stage 39 | Dynamic System Dashboard MOTD)
           set -u
           export LC_NUMERIC=C
+          export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
           {% raw %}
 
           if [ -n "${NO_COLOR:-}" ]; then
@@ -216,7 +243,216 @@
           printf '\n'
 
     # ==================================================================
-    # 3. INTEGRASI KE LOGIN HOOK (UPDATE-MOTD VS PROFILE.D LINTAS DISTRO)
+    # 3. BERSIHKAN & NONAKTIFKAN MOTD LAMA / VENDOR YANG BERTUMPUK
+    # ==================================================================
+    - name: Cleanup | Ensure backup directory '{{ motd_backup_root }}' exists
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      loop:
+        - "{{ motd_backup_root }}"
+        - "{{ motd_backup_root }}/profile.d"
+        - "{{ motd_backup_root }}/motd.d"
+        - "{{ motd_backup_root }}/update-motd.d"
+        - "{{ motd_backup_root }}/rc"
+      when: effective_motd_disable_defaults | bool
+
+    - name: Cleanup | Scan /etc/profile.d for legacy/vendor MOTD & dashboard scripts
+      ansible.builtin.shell: |
+        if [ -d /etc/profile.d ]; then
+          for f in /etc/profile.d/*; do
+            [ -f "$f" ] || [ -L "$f" ] || continue
+            base=$(basename "$f")
+            [ "$base" = "99-infra-kit-motd.sh" ] && continue
+            case "$base" in
+              *motd*|*banner*|*sysinfo*|*dashboard*|*idcloudhost*|*afii*)
+                echo "$f"
+                continue
+                ;;
+            esac
+            if [ -r "$f" ] && grep -qiE '(idcloudhost|faishalnafi\.com/doc|me\.faishalnafi\.com|Development By|System Dashboard|AUTHORIZED ACCESS ONLY|Disk Space\.\.|Memory used\.\.|Swap in use\.\.|update-motd|/etc/motd)' "$f" 2>/dev/null; then
+              echo "$f"
+            fi
+          done
+        fi
+      register: legacy_profile_d_scripts
+      changed_when: false
+      check_mode: false
+      when: effective_motd_disable_defaults | bool
+
+    - name: Cleanup | Move legacy MOTD scripts from /etc/profile.d to backup directory (prevents /etc/profile sourcing)
+      ansible.builtin.shell: |
+        base=$(basename "{{ item }}")
+        mv -f "{{ item }}" "{{ motd_backup_root }}/profile.d/${base}"
+      loop: "{{ legacy_profile_d_scripts.stdout_lines | default([]) }}"
+      when:
+        - effective_motd_disable_defaults | bool
+        - (legacy_profile_d_scripts.stdout_lines | default([]) | length) > 0
+      changed_when: true
+
+    - name: Cleanup | Scan /etc/motd.d, /run/motd.d, and /usr/lib/motd.d for vendor notices (e.g. Cockpit)
+      ansible.builtin.shell: |
+        for d in /etc/motd.d /run/motd.d /usr/lib/motd.d; do
+          [ -d "$d" ] || continue
+          for p in "$d"/*; do
+            [ -e "$p" ] || [ -L "$p" ] || continue
+            basename "$p"
+          done
+        done | sort -u
+      register: detected_motd_d_names
+      changed_when: false
+      check_mode: false
+      when: effective_motd_disable_defaults | bool
+
+    - name: Cleanup | Backup custom regular files in /etc/motd.d before masking
+      ansible.builtin.shell: |
+        if [ -f "/etc/motd.d/{{ item }}" ] && [ ! -L "/etc/motd.d/{{ item }}" ] && [ -s "/etc/motd.d/{{ item }}" ]; then
+          cp -af "/etc/motd.d/{{ item }}" "{{ motd_backup_root }}/motd.d/{{ item }}"
+        fi
+      loop: "{{ detected_motd_d_names.stdout_lines | default([]) }}"
+      when:
+        - effective_motd_disable_defaults | bool
+        - (detected_motd_d_names.stdout_lines | default([]) | length) > 0
+      changed_when: false
+
+    - name: Cleanup | Ensure /etc/motd.d exists when vendor /run/motd.d or /usr/lib/motd.d notices exist
+      ansible.builtin.file:
+        path: /etc/motd.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when:
+        - effective_motd_disable_defaults | bool
+        - (detected_motd_d_names.stdout_lines | default([]) | length) > 0
+
+    - name: Cleanup | Mask all /etc/motd.d entries with symlink to /dev/null so Cockpit/vendor notices never stack
+      ansible.builtin.file:
+        src: /dev/null
+        dest: "/etc/motd.d/{{ item }}"
+        state: link
+        force: true
+      loop: "{{ detected_motd_d_names.stdout_lines | default([]) }}"
+      when:
+        - effective_motd_disable_defaults | bool
+        - (detected_motd_d_names.stdout_lines | default([]) | length) > 0
+
+    - name: Cleanup | Move legacy/vendor symlinks in /etc/update-motd.d to backup (symlinks ignore chmod a-x)
+      ansible.builtin.shell: |
+        if [ -d /etc/update-motd.d ]; then
+          for p in /etc/update-motd.d/*; do
+            [ -L "$p" ] || continue
+            base=$(basename "$p")
+            [ "$base" = "00-infra-kit-dashboard" ] && continue
+            mv -f "$p" "{{ motd_backup_root }}/update-motd.d/${base}" && echo "moved:$p"
+          done
+        fi
+      register: update_motd_symlink_cleanup
+      changed_when: "'moved:' in update_motd_symlink_cleanup.stdout"
+      when:
+        - effective_motd_disable_defaults | bool
+        - has_update_motd_dir | bool
+
+    - name: Cleanup | Find remaining files in /etc/update-motd.d
+      ansible.builtin.find:
+        paths: /etc/update-motd.d
+        file_type: file
+        excludes: "{{ ['00-infra-kit-dashboard'] if (motd_use_update_motd | bool) else omit }}"
+      register: existing_motd_scripts
+      when:
+        - effective_motd_disable_defaults | bool
+        - has_update_motd_dir | bool
+
+    - name: Cleanup | Disable execute bit on other /etc/update-motd.d scripts
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        mode: "a-x"
+      loop: "{{ existing_motd_scripts.files | default([]) }}"
+      when:
+        - effective_motd_disable_defaults | bool
+        - has_update_motd_dir | bool
+
+    - name: Cleanup | Backup and remove .hushlogin files so pam_motd is not silenced on Debian/Ubuntu
+      ansible.builtin.shell: |
+        removed=""
+        for hf in /root/.hushlogin /home/*/.hushlogin; do
+          [ -e "$hf" ] || [ -L "$hf" ] || continue
+          safe_name=$(echo "$hf" | sed 's|^/||; s|/|__|g')
+          mv -f "$hf" "{{ motd_backup_root }}/rc/${safe_name}"
+          removed="${removed} ${hf}"
+        done
+        echo "removed_hushlogin=${removed:-none}"
+      register: hushlogin_cleanup
+      changed_when: "'removed_hushlogin=none' not in hushlogin_cleanup.stdout"
+      when:
+        - effective_motd_disable_defaults | bool
+        - motd_use_update_motd | bool
+
+    - name: Cleanup | Scan global and user shell RC/profile files for external MOTD script calls
+      ansible.builtin.shell: |
+        rc_files="/etc/profile /etc/bash.bashrc /etc/bashrc /etc/zsh/zshrc /etc/zsh/zprofile /root/.bashrc /root/.bash_profile /root/.profile /root/.zshrc"
+        for h in /home/*; do
+          [ -d "$h" ] || continue
+          rc_files="$rc_files $h/.bashrc $h/.bash_profile $h/.profile $h/.zshrc"
+        done
+        for f in $rc_files; do
+          [ -f "$f" ] || continue
+          grep -nE '^\s*([^#].*)?(idcloudhost|faishalnafi\.com/doc|me\.faishalnafi\.com|Development By Afii|/etc/update-motd\.d|System Dashboard)' "$f" 2>/dev/null | while IFS= read -r hit; do
+            echo "${f}:${hit}"
+          done || true
+        done
+      register: rc_motd_scan_before
+      changed_when: false
+      check_mode: false
+      when: effective_motd_disable_defaults | bool
+
+    - name: Cleanup | Safely comment out external MOTD script calls in global/user RC files (with backup)
+      ansible.builtin.shell: |
+        rc_files="/etc/profile /etc/bash.bashrc /etc/bashrc /etc/zsh/zshrc /etc/zsh/zprofile /root/.bashrc /root/.bash_profile /root/.profile /root/.zshrc"
+        for h in /home/*; do
+          [ -d "$h" ] || continue
+          rc_files="$rc_files $h/.bashrc $h/.bash_profile $h/.profile $h/.zshrc"
+        done
+        changed_files=0
+        for f in $rc_files; do
+          [ -f "$f" ] || continue
+          if grep -vE '99-infra-kit-motd\.sh|/usr/local/bin/infra-kit-motd' "$f" 2>/dev/null | grep -qE '^\s*(sh|bash|zsh|dash|\.|source)?\s*["'\'']?/[a-zA-Z0-9_./-]*(motd|sysinfo|dashboard|idcloudhost|afii)[a-zA-Z0-9_./-]*["'\'']?\s*(;.*)?$'; then
+            safe_name=$(echo "$f" | sed 's|^/||; s|/|__|g')
+            cp -af "$f" "{{ motd_backup_root }}/rc/${safe_name}.bak"
+            sed -i -E '/99-infra-kit-motd\.sh|\/usr\/local\/bin\/infra-kit-motd/! s~^(\s*(sh|bash|zsh|dash|\.|source)?\s*["'\'']?/[a-zA-Z0-9_./-]*(motd|sysinfo|dashboard|idcloudhost|afii)[a-zA-Z0-9_./-]*["'\'']?\s*(;.*)?)$~# [disabled-by-infra-kit-motd] \1~' "$f"
+            changed_files=$((changed_files + 1))
+          fi
+        done
+        echo "updated_rc_files=${changed_files}"
+      register: rc_motd_comment_result
+      changed_when: "rc_motd_comment_result.stdout is not search('updated_rc_files=0')"
+      when:
+        - effective_motd_disable_defaults | bool
+        - (rc_motd_scan_before.stdout_lines | default([]) | length) > 0
+
+    - name: Cleanup | Rescan RC/profile files for any remaining inline MOTD blocks
+      ansible.builtin.shell: |
+        rc_files="/etc/profile /etc/bash.bashrc /etc/bashrc /etc/zsh/zshrc /etc/zsh/zprofile /root/.bashrc /root/.bash_profile /root/.profile /root/.zshrc"
+        for h in /home/*; do
+          [ -d "$h" ] || continue
+          rc_files="$rc_files $h/.bashrc $h/.bash_profile $h/.profile $h/.zshrc"
+        done
+        for f in $rc_files; do
+          [ -f "$f" ] || continue
+          grep -nE '^\s*([^#].*)?(idcloudhost|faishalnafi\.com/doc|me\.faishalnafi\.com|Development By Afii|/etc/update-motd\.d|System Dashboard)' "$f" 2>/dev/null | while IFS= read -r hit; do
+            echo "${f}:${hit}"
+          done || true
+        done
+      register: rc_motd_scan_after
+      changed_when: false
+      check_mode: false
+      when: effective_motd_disable_defaults | bool
+
+    # ==================================================================
+    # 4. INTEGRASI KE LOGIN HOOK (UPDATE-MOTD VS PROFILE.D LINTAS DISTRO)
     # ==================================================================
     - name: Dynamic PAM MOTD | Install /etc/update-motd.d/00-infra-kit-dashboard hook
       ansible.builtin.copy:
@@ -229,31 +465,26 @@
           exec /usr/local/bin/infra-kit-motd
       when: motd_use_update_motd | bool
 
-    - name: Dynamic PAM MOTD | Find other scripts in /etc/update-motd.d
-      ansible.builtin.find:
-        paths: /etc/update-motd.d
-        file_type: any
-        excludes:
-          - 00-infra-kit-dashboard
-      register: existing_motd_scripts
+    - name: Dynamic PAM MOTD | Refresh /run/motd.dynamic immediately when PAM dynamic MOTD is active
+      ansible.builtin.shell: "run-parts --lsbsysinit /etc/update-motd.d > /run/motd.dynamic.new && mv -f /run/motd.dynamic.new /run/motd.dynamic"
+      changed_when: false
       when:
         - motd_use_update_motd | bool
-        - effective_motd_disable_defaults | bool
-
-    - name: Dynamic PAM MOTD | Disable execute bit on default/vendor MOTD scripts to prevent clutter
-      ansible.builtin.file:
-        path: "{{ item.path }}"
-        mode: "a-x"
-      loop: "{{ existing_motd_scripts.files | default([]) }}"
-      when:
-        - motd_use_update_motd | bool
-        - effective_motd_disable_defaults | bool
+        - not ansible_check_mode
 
     - name: Dynamic PAM MOTD | Ensure profile.d hook is removed to prevent duplicate login banners
       ansible.builtin.file:
         path: /etc/profile.d/99-infra-kit-motd.sh
         state: absent
       when: motd_use_update_motd | bool
+
+    - name: Profile Hook (Non-PAM Dynamic Distros) | Remove 00-infra-kit-dashboard from /etc/update-motd.d if switching modes
+      ansible.builtin.file:
+        path: /etc/update-motd.d/00-infra-kit-dashboard
+        state: absent
+      when:
+        - not (motd_use_update_motd | bool)
+        - has_update_motd_dir | bool
 
     - name: Profile Hook (Non-PAM Dynamic Distros) | Ensure /etc/profile.d directory exists
       ansible.builtin.file:
@@ -301,7 +532,7 @@
         - (static_motd_stat.stat.size | default(0) | int) > 0
 
     # ==================================================================
-    # 4. SELF-TEST & VERIFICATION REPORT
+    # 5. SELF-TEST & VERIFICATION REPORT
     # ==================================================================
     - name: Self-Test 1 | Stat dashboard script and active login hook
       ansible.builtin.stat:
@@ -312,15 +543,20 @@
       register: motd_file_stats
       when: not ansible_check_mode
 
-    - name: Self-Test 2 | Execute /usr/local/bin/infra-kit-motd with NO_COLOR=1 to verify live output
-      ansible.builtin.command: /usr/local/bin/infra-kit-motd
+    - name: Self-Test 2 | Execute live MOTD mechanism (run-parts on dynamic PAM or direct generator)
+      ansible.builtin.shell: >-
+        {{
+          'run-parts --lsbsysinit /etc/update-motd.d'
+          if (motd_use_update_motd | bool)
+          else '/usr/local/bin/infra-kit-motd'
+        }}
       environment:
         NO_COLOR: "1"
       register: motd_render_test
       changed_when: false
       when: not ansible_check_mode
 
-    - name: Self-Test 3 | Assert dashboard generator and rendered metrics are valid
+    - name: Self-Test 3 | Assert dashboard generator, rendered metrics, and zero legacy vendor pollution
       ansible.builtin.assert:
         that:
           - "motd_file_stats.results[0].stat.exists | default(false)"
@@ -334,7 +570,11 @@
           - "'CPU Load' in motd_render_test.stdout"
           - "'Memory' in motd_render_test.stdout"
           - "'Disk Usage' in motd_render_test.stdout"
-        fail_msg: "GAGAL: Render MOTD dashboard gagal atau output tidak lengkap ({{ motd_render_test.stderr | default('') }})."
+          - "'IDCloudHost' not in motd_render_test.stdout"
+          - "'Development By Afii' not in motd_render_test.stdout"
+          - "'faishalnafi.com/doc' not in motd_render_test.stdout"
+          - "'me.faishalnafi.com' not in motd_render_test.stdout"
+        fail_msg: "GAGAL: Render MOTD dashboard gagal atau masih ada sisa output lama ({{ motd_render_test.stdout | default('') }})."
       when: not ansible_check_mode
 
     - name: Self-Test 4 | Assert all configured brand URLs appear in rendered MOTD dashboard
@@ -349,8 +589,11 @@
       ansible.builtin.debug:
         msg:
           - "=================================================================="
-          - "[MOTD REPORT] Host           : {{ inventory_hostname }} ({{ ansible_os_family }})"
-          - "[MOTD REPORT] Title          : {{ effective_motd_brand_title }} | {{ effective_motd_subtitle }}"
-          - "[MOTD REPORT] Hook Mode      : {{ 'pam_motd (/etc/update-motd.d/00-infra-kit-dashboard)' if (motd_use_update_motd | bool) else 'profile.d (/etc/profile.d/99-infra-kit-motd.sh)' }}"
-          - "[MOTD REPORT] Preview        : {{ ['check-mode (dry-run)'] if ansible_check_mode else (motd_render_test.stdout_lines | reject('equalto', '') | list) }}"
+          - "[MOTD REPORT] Host             : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[MOTD REPORT] Title            : {{ effective_motd_brand_title }} | {{ effective_motd_subtitle }}"
+          - "[MOTD REPORT] Hook Mode        : {{ 'pam_motd (/etc/update-motd.d/00-infra-kit-dashboard)' if (motd_use_update_motd | bool) else 'profile.d (/etc/profile.d/99-infra-kit-motd.sh)' }}"
+          - "[MOTD REPORT] Archived prof.d  : {{ legacy_profile_d_scripts.stdout_lines | default([]) if (legacy_profile_d_scripts.stdout_lines | default([]) | length > 0) else 'NONE' }}"
+          - "[MOTD REPORT] Masked motd.d    : {{ detected_motd_d_names.stdout_lines | default([]) if (detected_motd_d_names.stdout_lines | default([]) | length > 0) else 'NONE' }}"
+          - "[MOTD REPORT] Residual RC Hits : {{ rc_motd_scan_after.stdout_lines | default([]) if (rc_motd_scan_after.stdout_lines | default([]) | length > 0) else 'NONE' }}"
+          - "[MOTD REPORT] Preview          : {{ ['check-mode (dry-run)'] if ansible_check_mode else (motd_render_test.stdout_lines | reject('equalto', '') | list) }}"
           - "=================================================================="
