@@ -1,0 +1,285 @@
+---
+- name: Stage 34 | Install & Configure Tailscale Mesh VPN (Opt-In, All 6 OS Families)
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_ts_port: "{{ tailscale_port | default(41641) | int }}"
+    effective_ts_auth_key: "{{ tailscale_auth_key | default('') }}"
+    effective_ts_accept_routes: "{{ tailscale_accept_routes | default(false) | bool }}"
+    effective_ts_accept_dns: "{{ tailscale_accept_dns | default(true) | bool }}"
+    effective_ts_ssh: "{{ tailscale_ssh | default(false) | bool }}"
+    effective_ts_routes: "{{ tailscale_advertise_routes | default('') }}"
+    effective_ts_exit_node: "{{ tailscale_advertise_exit_node | default(false) | bool }}"
+    tailscale_hostname: ""
+    tailscale_force_up: false
+
+  tasks:
+    # ==================================================================
+    # 1. INSTALASI TAILSCALE DARI REPO RESMI (6 FAMILY LINUX)
+    # ==================================================================
+    - name: Debian Family | Read /etc/os-release to map official Tailscale repo
+      ansible.builtin.slurp:
+        src: /etc/os-release
+      when: ansible_os_family == "Debian"
+      register: ts_deb_os_release_raw
+
+    - name: Debian Family | Determine Tailscale APT distro and codename
+      ansible.builtin.set_fact:
+        ts_deb_distro: >-
+          {{
+            'ubuntu' if (
+              (ansible_distribution | lower in ['ubuntu', 'pop!_os', 'linuxmint']) or
+              ('ubuntu' in (ts_deb_os_release_raw.content | b64decode | lower))
+            ) else 'debian'
+          }}
+        ts_deb_codename: >-
+          {{
+            (
+              ((ts_deb_os_release_raw.content | b64decode | regex_findall('(?m)^UBUNTU_CODENAME=(.+)$')) | default([''], true) | first)
+              or ((ts_deb_os_release_raw.content | b64decode | regex_findall('(?m)^VERSION_CODENAME=(.+)$')) | default([''], true) | first)
+              or ansible_distribution_release
+            ) | regex_replace('["\r]', '') | trim
+          }}
+      when: ansible_os_family == "Debian"
+
+    - name: Debian Family | Install APT prerequisites
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: Debian Family | Ensure /etc/apt/keyrings directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: ansible_os_family == "Debian"
+
+    - name: Debian Family | Download official Tailscale APT keyring
+      ansible.builtin.get_url:
+        url: "https://pkgs.tailscale.com/stable/{{ ts_deb_distro }}/{{ ts_deb_codename }}.noarmor.gpg"
+        dest: /etc/apt/keyrings/tailscale-archive-keyring.gpg
+        owner: root
+        group: root
+        mode: "0644"
+      when: ansible_os_family == "Debian"
+
+    - name: Debian Family | Configure official Tailscale APT repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/tailscale.list
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          deb [signed-by=/etc/apt/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/{{ ts_deb_distro }} {{ ts_deb_codename }} main
+      when: ansible_os_family == "Debian"
+      register: ts_apt_repo
+
+    - name: Debian Family | Install tailscale package via apt
+      ansible.builtin.apt:
+        name: tailscale
+        state: present
+        update_cache: "{{ ts_apt_repo.changed | default(false) }}"
+      when: ansible_os_family == "Debian"
+
+    - name: RedHat Family | Download official Tailscale YUM/DNF repository
+      ansible.builtin.get_url:
+        url: "{{ 'https://pkgs.tailscale.com/stable/fedora/tailscale.repo' if ansible_distribution == 'Fedora' else ('https://pkgs.tailscale.com/stable/rhel/' ~ ansible_distribution_major_version ~ '/tailscale.repo') }}"
+        dest: /etc/yum.repos.d/tailscale.repo
+        owner: root
+        group: root
+        mode: "0644"
+      when: ansible_os_family == "RedHat"
+
+    - name: RedHat Family | Install tailscale package
+      ansible.builtin.package:
+        name: tailscale
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: SUSE Family | Download official Tailscale Zypper repository
+      ansible.builtin.get_url:
+        url: "{{ 'https://pkgs.tailscale.com/stable/opensuse/tumbleweed/tailscale.repo' if ('Tumbleweed' in ansible_distribution) else ('https://pkgs.tailscale.com/stable/opensuse/leap/' ~ ansible_distribution_version ~ '/tailscale.repo') }}"
+        dest: /etc/zypp/repos.d/tailscale.repo
+        owner: root
+        group: root
+        mode: "0644"
+      when: ansible_os_family == "Suse"
+
+    - name: SUSE Family | Import GPG key and install tailscale via zypper
+      ansible.builtin.shell: |
+        zypper --non-interactive --gpg-auto-import-keys refresh >/dev/null
+        zypper --non-interactive install -y tailscale
+      when: ansible_os_family == "Suse"
+      register: suse_ts_install
+      changed_when: "'Nothing to do.' not in suse_ts_install.stdout"
+
+    - name: Archlinux Family | Install tailscale via pacman
+      ansible.builtin.command: pacman -Sy --noconfirm --needed tailscale
+      when: ansible_os_family == "Archlinux"
+      register: arch_ts_install
+      changed_when: "'there is nothing to do' not in arch_ts_install.stdout"
+
+    - name: Alpine Family | Install tailscale and tailscale-openrc via apk
+      ansible.builtin.command: apk add --no-cache tailscale tailscale-openrc
+      when: ansible_os_family == "Alpine"
+      register: alpine_ts_install
+      changed_when: "'Installing' in alpine_ts_install.stdout"
+
+    - name: Gentoo Family | Install tailscale via emerge
+      ansible.builtin.command: emerge --noreplace net-vpn/tailscale
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_ts_install
+      changed_when: "'>>> Installing' in gentoo_ts_install.stdout"
+
+    # ==================================================================
+    # 2. KONFIGURASI IP FORWARDING (JIKA SUBNET ROUTER / EXIT NODE) & SERVICE
+    # ==================================================================
+    - name: Check current net.ipv4.ip_forward when advertising routes or exit node
+      ansible.builtin.command: sysctl -n net.ipv4.ip_forward
+      when: (effective_ts_routes | length > 0) or effective_ts_exit_node
+      register: ts_ip_forward_check
+      changed_when: false
+      failed_when: false
+
+    - name: Ensure IP forwarding is enabled for Tailscale subnet router / exit node
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/95-infra-kit-tailscale-forward.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          net.ipv4.ip_forward = 1
+          net.ipv6.conf.all.forwarding = 1
+      when:
+        - (effective_ts_routes | length > 0) or effective_ts_exit_node
+        - (ts_ip_forward_check.stdout | default('0') | trim) != "1"
+      notify: Reload Tailscale sysctl
+
+    - name: Flush handlers to apply Tailscale sysctl if updated
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check whether /etc/init.d/tailscale exists instead of tailscaled on OpenRC
+      ansible.builtin.stat:
+        path: /etc/init.d/tailscaled
+      when: ansible_service_mgr != "systemd"
+      register: openrc_tailscaled_stat
+
+    - name: Determine Tailscale service name
+      ansible.builtin.set_fact:
+        tailscale_service_name: "{{ 'tailscaled' if (ansible_service_mgr == 'systemd' or (openrc_tailscaled_stat.stat.exists | default(false))) else 'tailscale' }}"
+
+    - name: Enable and start Tailscale daemon service
+      ansible.builtin.service:
+        name: "{{ tailscale_service_name }}"
+        enabled: true
+        state: started
+
+    # ==================================================================
+    # 3. AUTENTIKASI & KONEKSI TAILSCALE UP (OPSIONAL AUTH KEY)
+    # ==================================================================
+    - name: Query current Tailscale daemon status JSON
+      ansible.builtin.command: tailscale status --json
+      register: ts_status_before
+      failed_when: false
+      changed_when: false
+
+    - name: Parse Tailscale BackendState
+      ansible.builtin.set_fact:
+        ts_backend_state_before: "{{ ((ts_status_before.stdout if ((ts_status_before.stdout | default('') | trim).startswith('{')) else '{}') | from_json).get('BackendState', 'Unknown') }}"
+
+    - name: Build Tailscale CLI flags
+      ansible.builtin.set_fact:
+        ts_up_flags: >-
+          {{
+            [
+              '--accept-routes=' ~ (effective_ts_accept_routes | lower),
+              '--accept-dns=' ~ (effective_ts_accept_dns | lower)
+            ]
+            + (['--hostname=' ~ tailscale_hostname] if (tailscale_hostname | length > 0) else [])
+            + (['--ssh'] if effective_ts_ssh else [])
+            + (['--advertise-routes=' ~ effective_ts_routes] if (effective_ts_routes | length > 0) else [])
+            + (['--advertise-exit-node'] if effective_ts_exit_node else [])
+          }}
+
+    - name: Bring Tailscale up with auth key when not yet Running
+      ansible.builtin.shell: 'tailscale up --auth-key="$TS_AUTH_KEY" {{ ts_up_flags | join(" ") }}'
+      environment:
+        TS_AUTH_KEY: "{{ effective_ts_auth_key }}"
+      when:
+        - (effective_ts_auth_key | length) > 0
+        - (ts_backend_state_before != 'Running') or (tailscale_force_up | bool)
+      no_log: true
+      changed_when: true
+
+    - name: Apply updated Tailscale flags when already Running and tailscale_force_up is enabled
+      ansible.builtin.command: "tailscale up {{ ts_up_flags | join(' ') }}"
+      when:
+        - (effective_ts_auth_key | length) == 0
+        - ts_backend_state_before == 'Running'
+        - tailscale_force_up | bool
+      changed_when: true
+
+    # ==================================================================
+    # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Self-Test 1 | Verify tailscale binary version
+      ansible.builtin.command: tailscale version
+      register: ts_version_cmd
+      changed_when: false
+
+    - name: Self-Test 2 | Check tailscaled service active status
+      ansible.builtin.command: "{{ 'systemctl is-active ' ~ tailscale_service_name if ansible_service_mgr == 'systemd' else 'rc-service ' ~ tailscale_service_name ~ ' status' }}"
+      register: ts_service_cmd
+      changed_when: false
+
+    - name: Self-Test 3 | Query final Tailscale status JSON and IPv4
+      ansible.builtin.shell: |
+        tailscale status --json
+      register: ts_status_after
+      failed_when: false
+      changed_when: false
+
+    - name: Parse final Tailscale status JSON
+      ansible.builtin.set_fact:
+        ts_status_after_json: "{{ (ts_status_after.stdout if ((ts_status_after.stdout | default('') | trim).startswith('{')) else '{}') | from_json }}"
+
+    - name: Self-Test 4 | Query assigned Tailscale IPv4 address if Running
+      ansible.builtin.command: tailscale ip -4
+      when: "ts_status_after_json.get('BackendState', '') == 'Running'"
+      register: ts_ipv4_cmd
+      changed_when: false
+
+    - name: Self-Test 5 | Assert Tailscale service is active (and Running when auth key was provided)
+      ansible.builtin.assert:
+        that:
+          - "ts_version_cmd.rc == 0"
+          - "ts_service_cmd.rc == 0"
+          - "((effective_ts_auth_key | length) == 0) or (ts_status_after_json.get('BackendState', '') == 'Running')"
+        fail_msg: "GAGAL: Tailscale daemon belum aktif atau gagal terhubung dengan auth key."
+        success_msg: "SUKSES: Tailscale terpasang dan daemon aktif."
+
+    - name: Self-Test Summary | Display Tailscale report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[TAILSCALE REPORT] Host          : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[TAILSCALE REPORT] Version       : {{ ts_version_cmd.stdout_lines[0] if ((ts_version_cmd.stdout_lines | default([]) | length) > 0) else 'OK' }}"
+          - "[TAILSCALE REPORT] Service       : {{ tailscale_service_name }} (ACTIVE)"
+          - "[TAILSCALE REPORT] Backend State : {{ ts_status_after_json.get('BackendState', 'NeedsLogin') }}"
+          - "[TAILSCALE REPORT] Tailscale IP  : {{ (ts_ipv4_cmd.stdout | default('') | trim) if (ts_ipv4_cmd is defined and ts_ipv4_cmd.stdout is defined) else 'Menunggu login (jalankan sudo tailscale up atau pass -e tailscale_auth_key=...)' }}"
+          - "[TAILSCALE REPORT] Firewall      : Dikelola terpusat di playbooks/23-firewall.yml (firewall_open_tailscale)"
+          - "=================================================================="
+
+  handlers:
+    - name: Reload Tailscale sysctl
+      ansible.builtin.command: sysctl -e -p /etc/sysctl.d/95-infra-kit-tailscale-forward.conf
+      changed_when: true

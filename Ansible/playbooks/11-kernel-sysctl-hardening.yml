@@ -1,5 +1,5 @@
 ---
-- name: Stage 10 | Apply Kernel & Network Stack Hardening (sysctl)
+- name: Stage 11 | Apply Kernel & Network Stack Hardening (sysctl)
   hosts: all
   become: true
   gather_facts: true

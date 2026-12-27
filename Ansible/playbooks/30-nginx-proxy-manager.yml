@@ -1,0 +1,209 @@
+---
+- name: Stage 30 | Install & Configure Nginx Proxy Manager (Opt-In, Docker Compose)
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    npm_image: "jc21/nginx-proxy-manager:latest"
+    npm_mariadb_image: "linuxserver/mariadb:latest"
+    npm_install_dir: "/opt/infra-kit/nginx-proxy-manager"
+    npm_http_port: 80
+    npm_https_port: 443
+    effective_npm_admin_bind: "{{ npm_admin_bind_host | default('127.0.0.1') }}"
+    effective_npm_admin_port: "{{ npm_admin_port | default(81) | int }}"
+    effective_npm_tz: "{{ target_timezone | default('Asia/Jakarta') }}"
+    # Pilihan database: sqlite (default resmi) | mariadb
+    npm_db_engine: "sqlite"
+    npm_db_name: "npm"
+    npm_db_user: "npm"
+    # Wajib diisi via -e / Vault jika npm_db_engine == "mariadb"
+    npm_db_password: ""
+    npm_db_root_password: ""
+    npm_skip_conflict_check: false
+
+  tasks:
+    # ==================================================================
+    # 1. VALIDASI PRASYARAT DOCKER, COMPOSE, DB SECRETS & KONFLIK PORT
+    # ==================================================================
+    - name: Check if Docker CLI and Compose v2 plugin are installed
+      ansible.builtin.shell: |
+        command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1
+      register: docker_compose_prereq
+      failed_when: false
+      changed_when: false
+
+    - name: Assert Docker Engine and Docker Compose v2 plugin are installed
+      ansible.builtin.assert:
+        that:
+          - "docker_compose_prereq.rc == 0"
+        fail_msg: "GAGAL: Docker Engine / Docker Compose v2 belum terpasang! Jalankan playbooks/27-docker.yml terlebih dahulu."
+        success_msg: "Prasyarat terpenuhi: Docker Engine & Docker Compose v2 aktif."
+
+    - name: Validate database configuration for Nginx Proxy Manager
+      ansible.builtin.assert:
+        that:
+          - "npm_db_engine in ['sqlite', 'mariadb']"
+          - "(npm_db_engine != 'mariadb') or (((npm_db_password | length) > 0) and ((npm_db_root_password | length) > 0))"
+        fail_msg: "GAGAL: npm_db_engine harus 'sqlite' atau 'mariadb' (dan npm_db_password/npm_db_root_password wajib diisi via Vault/-e untuk MariaDB)."
+
+    - name: Check if nginx-proxy-manager container is already deployed
+      ansible.builtin.command: docker inspect -f '{{ '{{' }}.State.Running{{ '}}' }}' nginx-proxy-manager
+      register: npm_existing_inspect
+      failed_when: false
+      changed_when: false
+
+    - name: Set NPM already deployed fact
+      ansible.builtin.set_fact:
+        npm_already_deployed: "{{ npm_existing_inspect.rc == 0 }}"
+        npm_check_host: "{{ '127.0.0.1' if effective_npm_admin_bind in ['0.0.0.0', '::', ''] else effective_npm_admin_bind }}"
+
+    - name: Check for conflicting web servers or panels on ports {{ npm_http_port }}, {{ npm_https_port }}, and {{ effective_npm_admin_port }}
+      ansible.builtin.shell: |
+        conflicts=""
+        for bin in nginx apache2 httpd lsws lshttpd bt; do
+          command -v "$bin" >/dev/null 2>&1 && conflicts="$conflicts $bin"
+        done
+        [ -d /www/server/panel ] && conflicts="$conflicts aaPanel"
+        [ -d /usr/local/CyberCP ] && conflicts="$conflicts CyberPanel"
+        if ss -lntp 2>/dev/null | grep -qE ':({{ npm_http_port }}|{{ npm_https_port }}|{{ effective_npm_admin_port }})\b'; then
+          conflicts="$conflicts ports-in-use"
+        fi
+        echo "$conflicts" | xargs
+      when:
+        - not (npm_already_deployed | bool)
+        - not (npm_skip_conflict_check | bool)
+      register: npm_conflicts
+      changed_when: false
+
+    - name: Assert ports {{ npm_http_port }}/{{ npm_https_port }}/{{ effective_npm_admin_port }} and web server are clean
+      ansible.builtin.assert:
+        that:
+          - "(npm_conflicts.stdout | default('') | trim) == ''"
+        fail_msg: "GAGAL: Terdeteksi layanan/port bentrok untuk Nginx Proxy Manager: {{ npm_conflicts.stdout }}. Gunakan host bersih atau override dengan -e npm_skip_conflict_check=true."
+        success_msg: "Port dan host bersih untuk Nginx Proxy Manager."
+      when:
+        - not (npm_already_deployed | bool)
+        - not (npm_skip_conflict_check | bool)
+
+    # ==================================================================
+    # 2. SIAPKAN DIREKTORI PERSISTEN, COMPOSE.YML & DEPLOY STACK
+    # ==================================================================
+    - name: Ensure Nginx Proxy Manager persistent directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+      loop:
+        - "{{ npm_install_dir }}"
+        - "{{ npm_install_dir }}/data"
+        - "{{ npm_install_dir }}/letsencrypt"
+
+    - name: Ensure MariaDB data directory exists when mariadb engine is selected
+      ansible.builtin.file:
+        path: "{{ npm_install_dir }}/mysql"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+      when: npm_db_engine == "mariadb"
+
+    - name: Deploy {{ npm_install_dir }}/compose.yml
+      ansible.builtin.copy:
+        dest: "{{ npm_install_dir }}/compose.yml"
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          services:
+            app:
+              image: {{ npm_image }}
+              container_name: nginx-proxy-manager
+              restart: unless-stopped
+              ports:
+                - "{{ npm_http_port }}:80"
+                - "{{ npm_https_port }}:443"
+                - "{{ effective_npm_admin_bind }}:{{ effective_npm_admin_port }}:81"
+              environment:
+                TZ: "{{ effective_npm_tz }}"
+          {% if npm_db_engine == 'mariadb' %}
+                DB_MYSQL_HOST: "db"
+                DB_MYSQL_PORT: 3306
+                DB_MYSQL_USER: "{{ npm_db_user }}"
+                DB_MYSQL_PASSWORD: "{{ npm_db_password }}"
+                DB_MYSQL_NAME: "{{ npm_db_name }}"
+          {% endif %}
+              volumes:
+                - ./data:/data
+                - ./letsencrypt:/etc/letsencrypt
+          {% if npm_db_engine == 'mariadb' %}
+              depends_on:
+                - db
+
+            db:
+              image: {{ npm_mariadb_image }}
+              container_name: npm-mariadb
+              restart: unless-stopped
+              environment:
+                MYSQL_ROOT_PASSWORD: "{{ npm_db_root_password }}"
+                MYSQL_DATABASE: "{{ npm_db_name }}"
+                MYSQL_USER: "{{ npm_db_user }}"
+                MYSQL_PASSWORD: "{{ npm_db_password }}"
+              volumes:
+                - ./mysql:/var/lib/mysql
+          {% endif %}
+      no_log: "{{ npm_db_engine == 'mariadb' }}"
+      register: npm_compose_file
+
+    - name: Start or update Nginx Proxy Manager stack via docker compose
+      ansible.builtin.command: docker compose up -d
+      args:
+        chdir: "{{ npm_install_dir }}"
+      register: npm_compose_up
+      changed_when: >-
+        ('Started' in (npm_compose_up.stdout ~ npm_compose_up.stderr)) or
+        ('Created' in (npm_compose_up.stdout ~ npm_compose_up.stderr)) or
+        ('Recreated' in (npm_compose_up.stdout ~ npm_compose_up.stderr))
+
+    # ==================================================================
+    # 3. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Self-Test 1 | Verify nginx-proxy-manager container is running
+      ansible.builtin.command: docker inspect -f '{{ '{{' }}.State.Running{{ '}}' }}' nginx-proxy-manager
+      register: npm_running_check
+      changed_when: false
+
+    - name: Self-Test 2 | Check Nginx Proxy Manager API endpoint (/api/)
+      ansible.builtin.uri:
+        url: "http://{{ npm_check_host }}:{{ effective_npm_admin_port }}/api/"
+        return_content: true
+        status_code: 200
+      register: npm_api_health
+      retries: 20
+      delay: 3
+      until: npm_api_health.status == 200
+
+    - name: Self-Test 3 | Assert container is running and API status is OK
+      ansible.builtin.assert:
+        that:
+          - "(npm_running_check.stdout | trim) == 'true'"
+          - "npm_api_health.status == 200"
+          - "(npm_api_health.json.status | default('')) == 'OK'"
+        fail_msg: "GAGAL: Nginx Proxy Manager tidak sehat atau API /api/ tidak merespons OK."
+        success_msg: "SUKSES: Nginx Proxy Manager aktif dan API merespons OK."
+
+    - name: Self-Test Summary | Display Nginx Proxy Manager report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[NPM REPORT] Host          : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[NPM REPORT] Image         : {{ npm_image }}"
+          - "[NPM REPORT] DB Engine     : {{ npm_db_engine }}"
+          - "[NPM REPORT] Proxy Ports   : {{ npm_http_port }}/tcp (HTTP), {{ npm_https_port }}/tcp (HTTPS)"
+          - "[NPM REPORT] Admin UI URL  : http://{{ effective_npm_admin_bind }}:{{ effective_npm_admin_port }}"
+          - "[NPM REPORT] API Version   : {{ npm_api_health.json.version.major | default('?') }}.{{ npm_api_health.json.version.minor | default('?') }}.{{ npm_api_health.json.version.revision | default('?') }} (setup={{ npm_api_health.json.setup | default('unknown') }})"
+          - "[NPM REPORT] Firewall      : Dikelola terpusat di playbooks/23-firewall.yml (firewall_enable_web_ports & firewall_open_npm_admin)"
+          - "=================================================================="

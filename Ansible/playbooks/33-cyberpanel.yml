@@ -1,11 +1,10 @@
 ---
-- name: Stage 22 | Install & Verify CyberPanel (OpenLiteSpeed)
+- name: Stage 33 | Install & Verify CyberPanel OpenLiteSpeed (Opt-In)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
 
   vars:
-    # Pilihan resmi unattended: "ols" (OpenLiteSpeed)
     cyberpanel_webserver: "ols"
     cyberpanel_install_full_services: "y"
     cyberpanel_remote_mysql: "n"
@@ -13,10 +12,10 @@
     cyberpanel_install_redis: "y"
     cyberpanel_admin_email: "admin@cyberpanel.net"
     # Opsional: set via extra-vars (-e) atau Ansible Vault.
-    # Jika kosong, installer otomatis memakai password acak (-p r) yang disimpan di /root/.litespeed_password.
+    # Jika kosong, installer otomatis memakai password acak (-p r) di /root/.litespeed_password.
     cyberpanel_admin_password: ""
-    cyberpanel_port: 8090
-    cyberpanel_open_firewall: false
+    cyberpanel_force_credential_update: false
+    effective_cyberpanel_port: "{{ cyberpanel_port | default(8090) | int }}"
     cyberpanel_skip_conflict_check: false
 
   tasks:
@@ -46,10 +45,11 @@
         done
         [ -d /www/server/panel ] && conflicts="$conflicts aaPanel"
         if command -v docker >/dev/null 2>&1; then
-          docker service ls --format '{{ '{{' }}.Name{{ '}}' }}' 2>/dev/null | grep -q '^dokploy$' && conflicts="$conflicts Dokploy"
+          docker service ls --format '{{ '{{' }}.Name{{ '}}' }}' 2>/dev/null | grep -qx 'dokploy' && conflicts="$conflicts Dokploy"
+          docker inspect nginx-proxy-manager >/dev/null 2>&1 && conflicts="$conflicts NginxProxyManager"
         fi
-        if ss -lntp 2>/dev/null | grep -qE ':(80|443|{{ cyberpanel_port }})\b'; then
-          conflicts="$conflicts port-80/443/{{ cyberpanel_port }}-in-use"
+        if ss -lntp 2>/dev/null | grep -qE ':(80|443|{{ effective_cyberpanel_port }})\b'; then
+          conflicts="$conflicts port-80/443/{{ effective_cyberpanel_port }}-in-use"
         fi
         echo "$conflicts" | xargs
       when:
@@ -104,66 +104,37 @@
         state: absent
 
     # ==================================================================
-    # 3. OPSIONAL: PASSWORD ADMIN KUSTOM & BUKA PORT FIREWALL
+    # 3. OPSIONAL: ATUR PASSWORD ADMIN KUSTOM
     # ==================================================================
     - name: Update CyberPanel admin password if explicitly provided
       ansible.builtin.shell: 'cyberpanel changeAdminPassword --adminEmail "$CP_EMAIL" --adminPassword "$CP_PASS"'
       environment:
         CP_EMAIL: "{{ cyberpanel_admin_email }}"
         CP_PASS: "{{ cyberpanel_admin_password }}"
-      when: (cyberpanel_admin_password | length) > 0
+      when:
+        - (cyberpanel_admin_password | length) > 0
+        - (cyberpanel_install_cmd.changed | default(false)) or (cyberpanel_force_credential_update | bool)
       no_log: true
       changed_when: true
-
-    - name: UFW | Allow CyberPanel & OpenLiteSpeed ports if UFW is active
-      ansible.builtin.shell: |
-        if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-          ufw allow {{ item }}/tcp
-        fi
-      loop:
-        - 80
-        - 443
-        - 7080
-        - "{{ cyberpanel_port }}"
-      when:
-        - cyberpanel_open_firewall | bool
-        - ansible_distribution == "Ubuntu"
-      changed_when: false
-
-    - name: firewalld | Allow CyberPanel & OpenLiteSpeed ports if firewalld is active
-      ansible.builtin.shell: |
-        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
-          firewall-cmd --permanent --add-port={{ item }}/tcp
-          firewall-cmd --reload
-        fi
-      loop:
-        - 80
-        - 443
-        - 7080
-        - "{{ cyberpanel_port }}"
-      when:
-        - cyberpanel_open_firewall | bool
-        - ansible_os_family == "RedHat"
-      changed_when: false
 
     # ==================================================================
     # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
     # ==================================================================
-    - name: Test 1 | Verify /usr/local/CyberCP exists
+    - name: Self-Test 1 | Verify /usr/local/CyberCP exists
       ansible.builtin.stat:
         path: /usr/local/CyberCP
       register: cyberpanel_final_stat
 
-    - name: Test 2 | Check lscpd and OpenLiteSpeed service status
+    - name: Self-Test 2 | Check lscpd and OpenLiteSpeed service status
       ansible.builtin.shell: |
         systemctl is-active lscpd
         systemctl is-active lshttpd || systemctl is-active lsws
       register: cyberpanel_services_status
       changed_when: false
 
-    - name: Test 3 | Check CyberPanel HTTPS web interface on port {{ cyberpanel_port }}
+    - name: Self-Test 3 | Check CyberPanel HTTPS web interface on port {{ effective_cyberpanel_port }}
       ansible.builtin.uri:
-        url: "https://127.0.0.1:{{ cyberpanel_port }}"
+        url: "https://127.0.0.1:{{ effective_cyberpanel_port }}"
         validate_certs: false
         status_code: [200, 301, 302]
       register: cyberpanel_http_check
@@ -171,22 +142,22 @@
       delay: 3
       until: cyberpanel_http_check.status in [200, 301, 302]
 
-    - name: Test 4 | Assert CyberPanel services and HTTPS panel are healthy
+    - name: Self-Test 4 | Assert CyberPanel services and HTTPS panel are healthy
       ansible.builtin.assert:
         that:
           - "cyberpanel_final_stat.stat.exists"
           - "cyberpanel_services_status.rc == 0"
           - "cyberpanel_http_check.status in [200, 301, 302]"
         fail_msg: "GAGAL: CyberPanel atau OpenLiteSpeed belum aktif."
-        success_msg: "SUKSES: CyberPanel dan OpenLiteSpeed aktif di port {{ cyberpanel_port }}."
+        success_msg: "SUKSES: CyberPanel dan OpenLiteSpeed aktif di port {{ effective_cyberpanel_port }}."
 
     - name: Self-Test Summary | Display CyberPanel report in terminal
       ansible.builtin.debug:
         msg:
           - "=================================================================="
-          - "[CYBERPANEL REPORT] Host           : {{ inventory_hostname }} ({{ ansible_distribution }} {{ ansible_distribution_version }})"
-          - "[CYBERPANEL REPORT] Web Server     : {{ cyberpanel_webserver | upper }} (lscpd + lshttpd/lsws AKTIF)"
-          - "[CYBERPANEL REPORT] Panel URL      : https://{{ ansible_host | default(inventory_hostname) }}:{{ cyberpanel_port }} (HTTP {{ cyberpanel_http_check.status }})"
-          - "[CYBERPANEL REPORT] Kredensial     : {{ 'Password kustom diterapkan' if ((cyberpanel_admin_password | length) > 0) else 'Password acak tersimpan di /root/.litespeed_password pada server' }}"
-          - "[CYBERPANEL REPORT] Firewall Ports : {{ ('80, 443, 7080, ' ~ (cyberpanel_port | string) ~ ' DIBUKA') if (cyberpanel_open_firewall | bool) else 'TIDAK DIUBAH (set cyberpanel_open_firewall=true jika ingin dibuka)' }}"
+          - "[CYBERPANEL REPORT] Host       : {{ inventory_hostname }} ({{ ansible_distribution }} {{ ansible_distribution_version }})"
+          - "[CYBERPANEL REPORT] Web Server : {{ cyberpanel_webserver | upper }} (lscpd + lshttpd/lsws AKTIF)"
+          - "[CYBERPANEL REPORT] Panel URL  : https://{{ ansible_host | default(inventory_hostname) }}:{{ effective_cyberpanel_port }} (HTTP {{ cyberpanel_http_check.status }})"
+          - "[CYBERPANEL REPORT] Kredensial : {{ 'Password kustom diterapkan' if ((cyberpanel_admin_password | length) > 0) else 'Password acak tersimpan di /root/.litespeed_password pada server' }}"
+          - "[CYBERPANEL REPORT] Firewall   : Dikelola terpusat di playbooks/23-firewall.yml (firewall_enable_web_ports & firewall_open_cyberpanel)"
           - "=================================================================="

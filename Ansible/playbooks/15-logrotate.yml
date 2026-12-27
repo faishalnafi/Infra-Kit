@@ -1,5 +1,5 @@
 ---
-- name: Stage 14 | Install & Configure Logrotate (All 6 OS Families)
+- name: Stage 15 | Install & Configure Logrotate (All 6 OS Families)
   hosts: all
   become: true
   gather_facts: true
@@ -112,7 +112,7 @@
         msg:
           - "=================================================================="
           - "[LOGROTATE REPORT] Host       : {{ inventory_hostname }} ({{ ansible_os_family }})"
-          - "[LOGROTATE REPORT] Version    : {{ logrotate_ver.stdout_lines[0] | default(logrotate_ver.stderr_lines[0] | default('OK')) }}"
+          - "[LOGROTATE REPORT] Version    : {{ (logrotate_ver.stdout_lines[0] if ((logrotate_ver.stdout_lines | default([]) | length) > 0) else (logrotate_ver.stderr_lines[0] if ((logrotate_ver.stderr_lines | default([]) | length) > 0) else 'OK')) }}"
           - "[LOGROTATE REPORT] Compress   : enabled in /etc/logrotate.conf"
           - "[LOGROTATE REPORT] Scheduler  : {{ 'logrotate.timer' if (ansible_service_mgr == 'systemd' and logrotate_timer_exists.rc == 0) else ('cron fallback' if ansible_service_mgr == 'systemd' else 'OpenRC crond') }}"
           - "=================================================================="

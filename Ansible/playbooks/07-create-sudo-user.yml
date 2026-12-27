@@ -7,7 +7,6 @@
   vars:
     effective_primary_user: "{{ primary_user | default('nafi') }}"
     effective_primary_password: "{{ primary_user_password | default('') }}"
-    effective_primary_pubkey: "{{ primary_user_ssh_pubkey | default('') }}"
 
   tasks:
     - name: Validate primary_user_password is provided (via -e or ansible-vault)
@@ -56,13 +55,6 @@
         state: present
       no_log: true
 
-    - name: Deploy SSH public key for '{{ effective_primary_user }}' if provided
-      ansible.builtin.authorized_key:
-        user: "{{ effective_primary_user }}"
-        key: "{{ effective_primary_pubkey }}"
-        state: present
-      when: (effective_primary_pubkey | length) > 0
-
     - name: Self-Test 1 | Verify user '{{ effective_primary_user }}' exists and belongs to '{{ sudo_group_name }}'
       ansible.builtin.command: "id {{ effective_primary_user }}"
       register: test_user_id
@@ -88,5 +80,5 @@
           - "[USER SUDO REPORT] Host       : {{ inventory_hostname }} ({{ ansible_os_family }})"
           - "[USER SUDO REPORT] User ID    : {{ test_user_id.stdout }}"
           - "[USER SUDO REPORT] Shell      : {{ primary_user_shell }}"
-          - "[USER SUDO REPORT] SSH Pubkey : {{ 'TERPASANG' if (effective_primary_pubkey | length > 0) else 'TIDAK DISET (login via password)' }}"
+          - "[USER SUDO REPORT] SSH Keys   : Dikelola terpisah di playbooks/08-add-ssh-key.yml"
           - "=================================================================="

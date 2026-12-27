@@ -1,5 +1,5 @@
 ---
-- name: Stage 21 | Enforce Mandatory Access Control (SELinux / AppArmor)
+- name: Stage 22 | Enforce Mandatory Access Control (SELinux / AppArmor)
   hosts: all
   become: true
   gather_facts: true

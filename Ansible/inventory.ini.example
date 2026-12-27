@@ -16,17 +16,25 @@ redhat
 ansible_user=ubuntu
 ansible_ssh_private_key_file=~/.ssh/id_ed25519
 
-# Opsional: tentukan host khusus untuk Stage 18 (Prometheus) & Stage 19 (Grafana).
-# Stage 17 (Node Exporter) tetap dipasang di seluruh host agar semua server terpantau.
+# Opsional: tentukan host khusus untuk Stage 19 (Prometheus) & Stage 20 (Grafana).
+# Stage 18 (Node Exporter) tetap dipasang di seluruh host agar semua server terpantau.
 # Jika grup [monitoring] tidak didefinisikan atau dikosongkan, site.yml akan
 # memasang Prometheus & Grafana pada seluruh host yang ditargetkan.
 # [monitoring]
 # ubuntu-01
 
-# Opsional: tentukan peran node untuk Stage 18 (Docker Swarm multi-node).
+# Opsional: tentukan peran node untuk Stage 28 (Docker Swarm multi-node).
 # Jika tidak didefinisikan, host pertama menjadi Primary Manager dan host lain (jika ada) menjadi Worker.
 # [swarm_managers]
 # ubuntu-01
 #
 # [swarm_workers]
 # debian-01
+
+# Opsional: tentukan host untuk Stage 35 (WireGuard Server) & Stage 36 (WireGuard Clients).
+# [wireguard_server]
+# ubuntu-01
+#
+# [wireguard_clients]
+# debian-01 wireguard_client_address=10.8.0.2/32
+# rocky-01  wireguard_client_address=10.8.0.3/32

@@ -1,5 +1,5 @@
 ---
-- name: Stage 22 | Configure Centralized Host Firewall (Default-Deny, Anti-Lockout)
+- name: Stage 23 | Configure Centralized Host Firewall (Default-Deny, Anti-Lockout)
   hosts: all
   become: true
   gather_facts: true
@@ -10,9 +10,26 @@
     effective_fw_prom: "{{ firewall_open_prometheus | default(false) | bool }}"
     effective_fw_ne: "{{ firewall_open_node_exporter | default(false) | bool }}"
     effective_fw_grafana: "{{ firewall_open_grafana | default(false) | bool }}"
+    effective_fw_swarm: "{{ firewall_open_docker_swarm | default(false) | bool }}"
+    effective_fw_portainer: "{{ firewall_open_portainer | default(false) | bool }}"
+    effective_fw_portainer_edge: "{{ portainer_enable_edge | default(false) | bool }}"
+    effective_fw_npm_admin: "{{ firewall_open_npm_admin | default(false) | bool }}"
+    effective_fw_dokploy: "{{ firewall_open_dokploy | default(false) | bool }}"
+    effective_fw_aapanel: "{{ firewall_open_aapanel | default(false) | bool }}"
+    effective_fw_cyberpanel: "{{ firewall_open_cyberpanel | default(false) | bool }}"
+    effective_fw_tailscale: "{{ firewall_open_tailscale | default(false) | bool }}"
+    effective_fw_wireguard: "{{ firewall_open_wireguard | default(false) | bool }}"
     effective_prom_port: "{{ prometheus_port | default(9090) | int }}"
     effective_ne_port: "{{ node_exporter_port | default(9100) | int }}"
     effective_grafana_port: "{{ grafana_http_port | default(3000) | int }}"
+    effective_portainer_port: "{{ portainer_https_port | default(9443) | int }}"
+    effective_portainer_edge_port: "{{ portainer_edge_port | default(8000) | int }}"
+    effective_npm_admin_port: "{{ npm_admin_port | default(81) | int }}"
+    effective_dokploy_port: "{{ dokploy_port | default(3000) | int }}"
+    effective_aapanel_port: "{{ aapanel_port | default(7800) | int }}"
+    effective_cyberpanel_port: "{{ cyberpanel_port | default(8090) | int }}"
+    effective_tailscale_port: "{{ tailscale_port | default(41641) | int }}"
+    effective_wireguard_port: "{{ wireguard_port | default(51820) | int }}"
 
   tasks:
     # ==================================================================
@@ -38,6 +55,13 @@
               + ([effective_prom_port] if effective_fw_prom else [])
               + ([effective_ne_port] if effective_fw_ne else [])
               + ([effective_grafana_port] if effective_fw_grafana else [])
+              + ([2377, 7946] if effective_fw_swarm else [])
+              + ([effective_portainer_port] if effective_fw_portainer else [])
+              + ([effective_portainer_edge_port] if (effective_fw_portainer and effective_fw_portainer_edge) else [])
+              + ([effective_npm_admin_port] if effective_fw_npm_admin else [])
+              + ([effective_dokploy_port] if effective_fw_dokploy else [])
+              + ([effective_aapanel_port] if effective_fw_aapanel else [])
+              + ([7080, effective_cyberpanel_port] if effective_fw_cyberpanel else [])
               + (firewall_extra_tcp_ports | default([]))
             ) | map('int') | unique | sort
           }}
@@ -45,6 +69,9 @@
           {{
             (
               ([443] if effective_fw_web else [])
+              + ([7946, 4789] if effective_fw_swarm else [])
+              + ([effective_tailscale_port] if effective_fw_tailscale else [])
+              + ([effective_wireguard_port] if effective_fw_wireguard else [])
               + (firewall_extra_udp_ports | default([]))
             ) | map('int') | unique | sort
           }}

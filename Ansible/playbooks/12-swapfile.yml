@@ -1,5 +1,5 @@
 ---
-- name: Stage 11 | Configure Emergency Swapfile
+- name: Stage 12 | Configure Emergency Swapfile
   hosts: all
   become: true
   gather_facts: true

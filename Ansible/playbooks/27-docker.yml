@@ -1,16 +1,14 @@
 ---
-- name: Stage 17 | Install & Configure Docker Engine (All 6 Linux Families)
+- name: Stage 27 | Install & Configure Docker Engine + Compose Plugin (Opt-In, All 6 OS Families)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
 
   vars:
-    # User non-root yang dimasukkan ke grup docker (hanya jika user ada di host)
-    docker_users:
-      - nafi
+    effective_docker_users: "{{ docker_users | default([primary_user | default('nafi')]) }}"
     docker_log_max_size: "50m"
     docker_log_max_file: "3"
-    # Catatan: Docker Swarm tidak mendukung live-restore=true (Stage 18 menonaktifkannya otomatis jika Swarm aktif)
+    # Catatan: Docker Swarm tidak mendukung live-restore=true (Stage 28 menonaktifkannya otomatis jika Swarm diinisialisasi)
     docker_live_restore: true
     docker_daemon_extra_config: {}
 
@@ -36,8 +34,8 @@
         docker_deb_codename: >-
           {{
             (
-              (debian_os_release_raw.content | b64decode | regex_search('(?m)^UBUNTU_CODENAME=(.+)$', '\1') | first | default(''))
-              or (debian_os_release_raw.content | b64decode | regex_search('(?m)^VERSION_CODENAME=(.+)$', '\1') | first | default(''))
+              ((debian_os_release_raw.content | b64decode | regex_findall('(?m)^UBUNTU_CODENAME=(.+)$')) | default([''], true) | first)
+              or ((debian_os_release_raw.content | b64decode | regex_findall('(?m)^VERSION_CODENAME=(.+)$')) | default([''], true) | first)
               or ansible_distribution_release
             ) | regex_replace('["\r]', '') | trim
           }}
@@ -64,16 +62,26 @@
         mode: "0755"
       when: ansible_os_family == "Debian"
 
+    - name: Debian Family | Check whether /etc/apt/keyrings/docker.gpg exists
+      ansible.builtin.stat:
+        path: /etc/apt/keyrings/docker.gpg
+      when: ansible_os_family == "Debian"
+      register: docker_gpg_stat
+
     - name: Debian Family | Download official Docker GPG key
       ansible.builtin.get_url:
         url: "https://download.docker.com/linux/{{ docker_deb_distro }}/gpg"
         dest: /tmp/docker-apt.gpg.key
         mode: "0644"
-      when: ansible_os_family == "Debian"
+      when:
+        - ansible_os_family == "Debian"
+        - not (docker_gpg_stat.stat.exists | default(false))
 
     - name: Debian Family | Dearmor Docker GPG key into /etc/apt/keyrings/docker.gpg
       ansible.builtin.command: gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg /tmp/docker-apt.gpg.key
-      when: ansible_os_family == "Debian"
+      when:
+        - ansible_os_family == "Debian"
+        - not (docker_gpg_stat.stat.exists | default(false))
       changed_when: true
 
     - name: Debian Family | Set permissions on /etc/apt/keyrings/docker.gpg
@@ -100,6 +108,7 @@
           # Managed by Ansible (Infra-Kit)
           deb [arch={{ docker_deb_arch }} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/{{ docker_deb_distro }} {{ docker_deb_codename }} stable
       when: ansible_os_family == "Debian"
+      register: docker_apt_repo
 
     - name: Debian Family | Install Docker Engine, CLI, containerd, Buildx, and Compose plugin
       ansible.builtin.apt:
@@ -110,7 +119,7 @@
           - docker-buildx-plugin
           - docker-compose-plugin
         state: present
-        update_cache: true
+        update_cache: "{{ docker_apt_repo.changed | default(false) }}"
       when: ansible_os_family == "Debian"
 
     - name: RedHat Family | Determine official Docker repository variant
@@ -124,7 +133,7 @@
 
     - name: RedHat Family | Install repository management utilities
       ansible.builtin.package:
-        name: "{{ 'dnf-plugins-core' if ansible_pkg_mgr == 'dnf' else 'yum-utils' }}"
+        name: "{{ 'dnf-plugins-core' if ansible_pkg_mgr in ['dnf', 'dnf5'] else 'yum-utils' }}"
         state: present
       when: ansible_os_family == "RedHat"
 
@@ -160,8 +169,8 @@
       register: arch_docker_install
       changed_when: "'there is nothing to do' not in arch_docker_install.stdout"
 
-    - name: Alpine Family | Install Docker and Compose CLI plugin via apk
-      ansible.builtin.command: apk add --no-cache docker docker-cli-compose
+    - name: Alpine Family | Install Docker, docker-openrc, and Compose CLI plugin via apk
+      ansible.builtin.command: apk add --no-cache docker docker-openrc docker-cli-compose
       when: ansible_os_family == "Alpine"
       register: alpine_docker_install
       changed_when: "'Installing' in alpine_docker_install.stdout"
@@ -170,7 +179,7 @@
       ansible.builtin.command: emerge --noreplace app-containers/docker app-containers/docker-cli app-containers/docker-compose
       when: ansible_os_family == "Gentoo"
       register: gentoo_docker_install
-      changed_when: true
+      changed_when: "'>>> Installing' in gentoo_docker_install.stdout"
 
     # ==================================================================
     # 2. KONFIGURASI DAEMON DOCKER & LOG ROTATION
@@ -235,17 +244,17 @@
         name: "{{ item }}"
         groups: docker
         append: true
-      loop: "{{ docker_users | select('in', getent_passwd.keys() | list) | list }}"
+      loop: "{{ effective_docker_users | select('in', getent_passwd.keys() | list) | list }}"
 
     # ==================================================================
     # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
     # ==================================================================
-    - name: Test 1 | Check Docker CLI version
+    - name: Self-Test 1 | Check Docker CLI version
       ansible.builtin.command: docker --version
       register: docker_version_cmd
       changed_when: false
 
-    - name: Test 2 | Check Docker Compose plugin or CLI version
+    - name: Self-Test 2 | Check Docker Compose plugin or CLI version
       ansible.builtin.shell: |
         if docker compose version >/dev/null 2>&1; then
           docker compose version
@@ -258,12 +267,12 @@
       register: docker_compose_cmd
       changed_when: false
 
-    - name: Test 3 | Check Docker daemon health via docker info
+    - name: Self-Test 3 | Check Docker daemon health via docker info
       ansible.builtin.command: "docker info --format 'ServerVersion={{ '{{' }}.ServerVersion{{ '}}' }} | Storage={{ '{{' }}.Driver{{ '}}' }} | Cgroup={{ '{{' }}.CgroupDriver{{ '}}' }} | Swarm={{ '{{' }}.Swarm.LocalNodeState{{ '}}' }}'"
       register: docker_info_cmd
       changed_when: false
 
-    - name: Test 4 | Assert Docker daemon and Compose are operational
+    - name: Self-Test 4 | Assert Docker daemon and Compose are operational
       ansible.builtin.assert:
         that:
           - "docker_version_cmd.rc == 0"
@@ -280,7 +289,7 @@
           - "[DOCKER REPORT] Docker Version : {{ docker_version_cmd.stdout | trim }}"
           - "[DOCKER REPORT] Compose        : {{ docker_compose_cmd.stdout | trim }}"
           - "[DOCKER REPORT] Daemon Info    : {{ docker_info_cmd.stdout | trim }}"
-          - "[DOCKER REPORT] Docker Users   : {{ (docker_users | select('in', getent_passwd.keys() | list) | list) | join(', ') | default('none', true) }}"
+          - "[DOCKER REPORT] Docker Users   : {{ (effective_docker_users | select('in', getent_passwd.keys() | list) | list) | join(', ') | default('none', true) }}"
           - "[DOCKER REPORT] Log Rotation   : max-size={{ docker_log_max_size }}, max-file={{ docker_log_max_file }}"
           - "=================================================================="
 

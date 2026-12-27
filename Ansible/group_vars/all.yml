@@ -18,6 +18,15 @@ primary_user: "nafi"
 primary_user_password: ""
 primary_user_ssh_pubkey: ""
 
+# Pengaturan playbook 08-add-ssh-key.yml (target user default mengikuti primary_user).
+ssh_key_user: "{{ primary_user }}"
+ssh_public_key: ""
+ssh_public_keys: []
+ssh_public_key_file: ""
+ssh_public_key_files: []
+ssh_key_exclusive: false
+site_require_ssh_key: false
+
 # Pengecualian user yang diizinkan login (user selain primary_user tidak dibuat otomatis).
 allowed_login_users:
   - nafi
@@ -55,6 +64,50 @@ grafana_http_port: 3000
 grafana_prometheus_url: "http://127.0.0.1:{{ prometheus_port }}"
 
 # ------------------------------------------------------------------------------
+# Opt-In Container Stacks & Control Panels (default bind aman ke loopback)
+# ------------------------------------------------------------------------------
+portainer_bind_host: "127.0.0.1"
+portainer_https_port: 9443
+portainer_enable_edge: false
+portainer_edge_port: 8000
+
+npm_admin_bind_host: "127.0.0.1"
+npm_admin_port: 81
+
+dokploy_bind_host: "127.0.0.1"
+dokploy_port: 3000
+
+aapanel_port: 7800
+cyberpanel_port: 8090
+
+# ------------------------------------------------------------------------------
+# Opt-In Mesh & VPN (Tailscale & WireGuard)
+# ------------------------------------------------------------------------------
+tailscale_port: 41641
+tailscale_auth_key: ""
+tailscale_accept_routes: false
+tailscale_accept_dns: true
+tailscale_ssh: false
+tailscale_advertise_routes: ""
+tailscale_advertise_exit_node: false
+
+wireguard_interface: "wg0"
+wireguard_port: 51820
+wireguard_subnet: "10.8.0.0/24"
+wireguard_server_vpn_ip: "10.8.0.1"
+wireguard_server_endpoint: ""
+wireguard_server_public_key: ""
+wireguard_client_allowed_ips: "{{ wireguard_subnet }}"
+wireguard_client_dns: ""
+wireguard_client_keepalive: 25
+
+# ------------------------------------------------------------------------------
+# Opt-In IaC Control Node Tooling (Ansible & Terraform)
+# ------------------------------------------------------------------------------
+terraform_version: "1.17.3"
+terraform_install_method: "auto"
+
+# ------------------------------------------------------------------------------
 # Centralized Host Firewall (satu-satunya pengatur UFW / firewalld / nftables)
 # ------------------------------------------------------------------------------
 firewall_ssh_port: "{{ ssh_target_port }}"
@@ -62,5 +115,13 @@ firewall_enable_web_ports: false
 firewall_open_prometheus: false
 firewall_open_node_exporter: false
 firewall_open_grafana: false
+firewall_open_docker_swarm: false
+firewall_open_portainer: false
+firewall_open_npm_admin: false
+firewall_open_dokploy: false
+firewall_open_aapanel: false
+firewall_open_cyberpanel: false
+firewall_open_tailscale: false
+firewall_open_wireguard: false
 firewall_extra_tcp_ports: []
 firewall_extra_udp_ports: []

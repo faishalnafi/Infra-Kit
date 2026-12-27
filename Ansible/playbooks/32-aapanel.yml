@@ -1,5 +1,5 @@
 ---
-- name: Stage 21 | Install & Verify aaPanel Hosting Control Panel
+- name: Stage 32 | Install & Verify aaPanel Hosting Control Panel (Opt-In)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
@@ -8,7 +8,7 @@
     # Opsional: set melalui extra-vars (-e) atau Ansible Vault (jangan hardcode di repo)
     aapanel_admin_user: ""
     aapanel_admin_password: ""
-    aapanel_open_firewall: false
+    aapanel_force_credential_update: false
     aapanel_skip_conflict_check: false
 
   tasks:
@@ -38,7 +38,8 @@
         done
         [ -d /usr/local/CyberCP ] && conflicts="$conflicts CyberPanel"
         if command -v docker >/dev/null 2>&1; then
-          docker service ls --format '{{ '{{' }}.Name{{ '}}' }}' 2>/dev/null | grep -q '^dokploy$' && conflicts="$conflicts Dokploy"
+          docker service ls --format '{{ '{{' }}.Name{{ '}}' }}' 2>/dev/null | grep -qx 'dokploy' && conflicts="$conflicts Dokploy"
+          docker inspect nginx-proxy-manager >/dev/null 2>&1 && conflicts="$conflicts NginxProxyManager"
         fi
         if ss -lntp 2>/dev/null | grep -qE ':(80|443)\b'; then
           conflicts="$conflicts port-80/443-in-use"
@@ -90,13 +91,15 @@
         state: absent
 
     # ==================================================================
-    # 3. OPSIONAL: ATUR KREDENSIAL & BUKA PORT FIREWALL
+    # 3. OPSIONAL: ATUR KREDENSIAL & BACA PORT PANEL
     # ==================================================================
     - name: Set custom aaPanel admin username if provided
       ansible.builtin.shell: 'printf "%s\n" "$AAPANEL_USER" | bt 6'
       environment:
         AAPANEL_USER: "{{ aapanel_admin_user }}"
-      when: (aapanel_admin_user | length) > 0
+      when:
+        - (aapanel_admin_user | length) > 0
+        - (aapanel_install_cmd.changed | default(false)) or (aapanel_force_credential_update | bool)
       no_log: true
       changed_when: true
 
@@ -104,7 +107,9 @@
       ansible.builtin.shell: 'printf "%s\n" "$AAPANEL_PASS" | bt 5'
       environment:
         AAPANEL_PASS: "{{ aapanel_admin_password }}"
-      when: (aapanel_admin_password | length) > 0
+      when:
+        - (aapanel_admin_password | length) > 0
+        - (aapanel_install_cmd.changed | default(false)) or (aapanel_force_credential_update | bool)
       no_log: true
       changed_when: true
 
@@ -116,41 +121,12 @@
 
     - name: Set detected aaPanel port fact
       ansible.builtin.set_fact:
-        aapanel_detected_port: "{{ (aapanel_port_file.content | default('') | b64decode | trim) or '7800' }}"
-
-    - name: UFW | Allow aaPanel port and HTTP/HTTPS if UFW is active
-      ansible.builtin.shell: |
-        if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-          ufw allow {{ item }}/tcp
-        fi
-      loop:
-        - 80
-        - 443
-        - "{{ aapanel_detected_port }}"
-      when:
-        - aapanel_open_firewall | bool
-        - ansible_os_family == "Debian"
-      changed_when: false
-
-    - name: firewalld | Allow aaPanel port and HTTP/HTTPS if firewalld is active
-      ansible.builtin.shell: |
-        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
-          firewall-cmd --permanent --add-port={{ item }}/tcp
-          firewall-cmd --reload
-        fi
-      loop:
-        - 80
-        - 443
-        - "{{ aapanel_detected_port }}"
-      when:
-        - aapanel_open_firewall | bool
-        - ansible_os_family == "RedHat"
-      changed_when: false
+        aapanel_detected_port: "{{ (aapanel_port_file.content | default('') | b64decode | trim) or (aapanel_port | default(7800) | string) }}"
 
     # ==================================================================
     # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
     # ==================================================================
-    - name: Test 1 | Verify aaPanel binary and bt CLI exist
+    - name: Self-Test 1 | Verify aaPanel binary and bt CLI exist
       ansible.builtin.stat:
         path: "{{ item }}"
       loop:
@@ -158,18 +134,18 @@
         - /usr/bin/bt
       register: aapanel_files_stat
 
-    - name: Test 2 | Check aaPanel service status
+    - name: Self-Test 2 | Check aaPanel service status
       ansible.builtin.shell: "/etc/init.d/bt status || systemctl is-active bt"
       register: aapanel_service_status
       changed_when: false
 
-    - name: Test 3 | Retrieve aaPanel access URL without printing password
+    - name: Self-Test 3 | Retrieve aaPanel access URL without printing password
       ansible.builtin.shell: "bt 14 | grep -viE 'password'"
       register: aapanel_info_sanitized
       changed_when: false
       failed_when: false
 
-    - name: Test 4 | Assert aaPanel is installed and running
+    - name: Self-Test 4 | Assert aaPanel is installed and running
       ansible.builtin.assert:
         that:
           - "aapanel_files_stat.results | map(attribute='stat.exists') | select('equalto', false) | list | length == 0"
@@ -187,5 +163,5 @@
           - "[AAPANEL REPORT] Info Akses     :"
           - "{{ aapanel_info_sanitized.stdout_lines | default(['Jalankan sudo bt 14 di server untuk melihat URL akses']) }}"
           - "[AAPANEL REPORT] Kredensial     : Disembunyikan demi keamanan. Jalankan 'sudo bt 14' / 'sudo bt 5' di server."
-          - "[AAPANEL REPORT] Firewall Ports : {{ ('80, 443, ' ~ aapanel_detected_port ~ ' DIBUKA') if (aapanel_open_firewall | bool) else 'TIDAK DIUBAH (set aapanel_open_firewall=true jika ingin dibuka)' }}"
+          - "[AAPANEL REPORT] Firewall       : Dikelola terpusat di playbooks/23-firewall.yml (firewall_enable_web_ports & firewall_open_aapanel)"
           - "=================================================================="

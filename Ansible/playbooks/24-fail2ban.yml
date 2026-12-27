@@ -1,5 +1,5 @@
 ---
-- name: Stage 23 | Install & Configure Fail2ban Intrusion Prevention
+- name: Stage 24 | Install & Configure Fail2ban Intrusion Prevention
   hosts: all
   become: true
   gather_facts: true
