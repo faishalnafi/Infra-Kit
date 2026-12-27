@@ -18,6 +18,15 @@ primary_user: "nafi"
 primary_user_password: ""
 primary_user_ssh_pubkey: ""
 
+# Pengaturan playbook 08-add-ssh-key.yml (target user default mengikuti primary_user).
+ssh_key_user: "{{ primary_user }}"
+ssh_public_key: ""
+ssh_public_keys: []
+ssh_public_key_file: ""
+ssh_public_key_files: []
+ssh_key_exclusive: false
+site_require_ssh_key: false
+
 # Pengecualian user yang diizinkan login (user selain primary_user tidak dibuat otomatis).
 allowed_login_users:
   - nafi
