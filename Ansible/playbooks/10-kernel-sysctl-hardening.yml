@@ -1,5 +1,5 @@
 ---
-- name: Stage 8 | Apply Kernel & Network Hardening (sysctl & TCP BBR)
+- name: Stage 10 | Apply Kernel & Network Stack Hardening (sysctl)
   hosts: all
   become: true
   gather_facts: true
@@ -7,48 +7,22 @@
   vars:
     sysctl_enable_ip_forward: 1
     sysctl_disable_ipv6: 0
-    sysctl_enable_bbr: true
 
   tasks:
-    # ==================================================================
-    # 1. SIAPKAN MODUL TCP BBR (DENGAN FALLBACK JIKA KERNEL TIDAK MENDUKUNG)
-    # ==================================================================
-    - name: Ensure /etc/modules-load.d directory exists
-      ansible.builtin.file:
-        path: /etc/modules-load.d
-        state: directory
-        mode: "0755"
-      when: sysctl_enable_bbr | bool
-
-    - name: Persist tcp_bbr kernel module loading at boot
-      ansible.builtin.copy:
-        dest: /etc/modules-load.d/infra-kit-bbr.conf
-        mode: "0644"
-        content: |
-          # Managed by Ansible (Infra-Kit)
-          tcp_bbr
-      when: sysctl_enable_bbr | bool
-
-    - name: Attempt to load tcp_bbr module and check available congestion controls
-      ansible.builtin.shell: |
-        modprobe tcp_bbr >/dev/null 2>&1 || true
-        sysctl -n net.ipv4.tcp_available_congestion_control
-      register: available_cc
-      changed_when: false
-      ignore_errors: true
-
-    - name: Determine whether TCP BBR is supported by current kernel
+    - name: Detect container guest context
       ansible.builtin.set_fact:
-        bbr_supported: "{{ (sysctl_enable_bbr | bool) and ('bbr' in (available_cc.stdout | default(''))) }}"
+        is_container_guest: >-
+          {{
+            (ansible_virtualization_role | default('') == 'guest') and
+            (ansible_virtualization_type | default('') in ['docker', 'lxc', 'podman', 'openvz', 'container'])
+          }}
 
-    # ==================================================================
-    # 2. TULIS & TERAPKAN /etc/sysctl.d/99-infra-kit-hardening.conf
-    # ==================================================================
     - name: Ensure /etc/sysctl.d directory exists
       ansible.builtin.file:
         path: /etc/sysctl.d
         state: directory
         mode: "0755"
+      when: not (is_container_guest | bool)
 
     - name: Deploy /etc/sysctl.d/99-infra-kit-hardening.conf
       ansible.builtin.copy:
@@ -60,12 +34,6 @@
           net.ipv4.ip_forward = {{ sysctl_enable_ip_forward }}
           net.ipv6.conf.all.disable_ipv6 = {{ sysctl_disable_ipv6 }}
           net.ipv6.conf.default.disable_ipv6 = {{ sysctl_disable_ipv6 }}
-
-          {% if bbr_supported | bool %}
-          # TCP BBR congestion control
-          net.core.default_qdisc = fq
-          net.ipv4.tcp_congestion_control = bbr
-          {% endif %}
 
           # Network stack hardening
           net.ipv4.tcp_syncookies = 1
@@ -95,36 +63,46 @@
           fs.protected_hardlinks = 1
           fs.protected_symlinks = 1
           fs.suid_dumpable = 0
-          fs.file-max = 2097152
+      when: not (is_container_guest | bool)
+      notify: Reload hardening sysctl
 
-    - name: Apply sysctl hardening parameters immediately
-      ansible.builtin.command: sysctl -e -p /etc/sysctl.d/99-infra-kit-hardening.conf
-      changed_when: true
+    - name: OpenRC | Ensure sysctl boot service is enabled for persistence
+      ansible.builtin.service:
+        name: sysctl
+        enabled: true
+      when:
+        - not (is_container_guest | bool)
+        - ansible_service_mgr != "systemd"
+      failed_when: false
 
-    # ==================================================================
-    # 3. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
-    # ==================================================================
-    - name: Test | Verify active kernel sysctl parameters
+    - name: Flush handlers to apply sysctl hardening immediately
+      ansible.builtin.meta: flush_handlers
+
+    - name: Self-Test | Verify active kernel sysctl hardening parameters
       ansible.builtin.command: >-
         sysctl
         net.ipv4.ip_forward
         net.ipv4.tcp_syncookies
         net.ipv4.conf.all.accept_redirects
-        net.ipv4.tcp_congestion_control
         kernel.randomize_va_space
-        fs.file-max
+        kernel.kptr_restrict
+        fs.suid_dumpable
+      when: not (is_container_guest | bool)
       register: sysctl_verify
       changed_when: false
 
-    - name: Test | Assert critical sysctl hardening values are active
+    - name: Self-Test | Assert critical sysctl hardening values are active
       ansible.builtin.assert:
         that:
           - "'net.ipv4.ip_forward = ' ~ (sysctl_enable_ip_forward | string) in sysctl_verify.stdout"
           - "'net.ipv4.tcp_syncookies = 1' in sysctl_verify.stdout"
           - "'net.ipv4.conf.all.accept_redirects = 0' in sysctl_verify.stdout"
           - "'kernel.randomize_va_space = 2' in sysctl_verify.stdout"
-        fail_msg: "GAGAL: Beberapa parameter sysctl belum sesuai! Output: {{ sysctl_verify.stdout }}"
-        success_msg: "SUKSES: Kernel & network hardening (sysctl) aktif."
+          - "'kernel.kptr_restrict = 2' in sysctl_verify.stdout"
+          - "'fs.suid_dumpable = 0' in sysctl_verify.stdout"
+        fail_msg: "GAGAL: Parameter sysctl hardening belum sesuai! Output: {{ sysctl_verify.stdout }}"
+        success_msg: "SUKSES: Kernel & network stack hardening (sysctl) aktif."
+      when: not (is_container_guest | bool)
 
     - name: Self-Test Summary | Display Kernel sysctl report in terminal
       ansible.builtin.debug:
@@ -132,7 +110,12 @@
           - "=================================================================="
           - "[SYSCTL REPORT] Host          : {{ inventory_hostname }} ({{ ansible_os_family }})"
           - "[SYSCTL REPORT] Kernel        : {{ ansible_kernel }}"
-          - "[SYSCTL REPORT] TCP BBR       : {{ 'AKTIF (bbr)' if (bbr_supported | bool) else 'FALLBACK (kernel tidak mendukung tcp_bbr)' }}"
+          - "[SYSCTL REPORT] Status        : {{ 'DILEWATI (Container Guest)' if (is_container_guest | bool) else 'AKTIF' }}"
           - "[SYSCTL REPORT] Active Values :"
-          - "{{ sysctl_verify.stdout_lines }}"
+          - "{{ sysctl_verify.stdout_lines if not (is_container_guest | bool) else ['N/A'] }}"
           - "=================================================================="
+
+  handlers:
+    - name: Reload hardening sysctl
+      ansible.builtin.command: sysctl -e -p /etc/sysctl.d/99-infra-kit-hardening.conf
+      changed_when: true

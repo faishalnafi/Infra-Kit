@@ -1,0 +1,78 @@
+---
+- name: Stage 2 | Enable EPEL Repository (RedHat Family except Fedora)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    epel_enable_crb: true
+
+  tasks:
+    - name: Check whether host requires EPEL repository
+      ansible.builtin.set_fact:
+        needs_epel_repo: "{{ (ansible_os_family == 'RedHat') and (ansible_distribution != 'Fedora') }}"
+
+    - name: RedHat Family | Install epel-release package
+      ansible.builtin.package:
+        name: epel-release
+        state: present
+      when: needs_epel_repo | bool
+
+    - name: RedHat Family | Check available CRB / PowerTools repository name
+      ansible.builtin.shell: |
+        if command -v dnf >/dev/null 2>&1; then
+          dnf repolist --all 2>/dev/null | awk 'NR>1 {print $1}' | grep -E '^(crb|powertools)$' | head -n 1 || true
+        fi
+      when:
+        - needs_epel_repo | bool
+        - epel_enable_crb | bool
+      register: crb_repo_name
+      changed_when: false
+
+    - name: RedHat Family | Check if CRB / PowerTools repository is already enabled
+      ansible.builtin.shell: |
+        dnf repolist --enabled 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx '{{ crb_repo_name.stdout | trim }}'
+      when:
+        - needs_epel_repo | bool
+        - epel_enable_crb | bool
+        - (crb_repo_name.stdout | default('') | trim | length) > 0
+      register: crb_repo_enabled
+      failed_when: false
+      changed_when: false
+
+    - name: RedHat Family | Enable CRB / PowerTools repository for EPEL dependencies
+      ansible.builtin.command: "dnf config-manager --set-enabled {{ crb_repo_name.stdout | trim }}"
+      when:
+        - needs_epel_repo | bool
+        - epel_enable_crb | bool
+        - (crb_repo_name.stdout | default('') | trim | length) > 0
+        - (crb_repo_enabled.rc | default(1)) != 0
+      changed_when: true
+
+    - name: RedHat Family | Verify epel repository is enabled
+      ansible.builtin.shell: |
+        if command -v dnf >/dev/null 2>&1; then
+          dnf repolist --enabled
+        else
+          yum repolist enabled
+        fi
+      when: needs_epel_repo | bool
+      register: epel_repolist
+      changed_when: false
+
+    - name: Self-Test | Assert epel repository is active on RedHat Enterprise derivatives
+      ansible.builtin.assert:
+        that:
+          - "'epel' in (epel_repolist.stdout | lower)"
+        fail_msg: "GAGAL: Repositori EPEL belum aktif di {{ inventory_hostname }}!"
+        success_msg: "SUKSES: Repositori EPEL aktif."
+      when: needs_epel_repo | bool
+
+    - name: Self-Test Summary | Display EPEL repository report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[EPEL REPORT] Host        : {{ inventory_hostname }} ({{ ansible_distribution }} / {{ ansible_os_family }})"
+          - "[EPEL REPORT] Status      : {{ 'EPEL AKTIF' if (needs_epel_repo | bool) else 'DILEWATI (bukan RHEL/Rocky/Alma/CentOS/Oracle)' }}"
+          - "[EPEL REPORT] CRB/PowerTls: {{ (crb_repo_name.stdout | default('') | trim) or 'N/A' }}"
+          - "=================================================================="

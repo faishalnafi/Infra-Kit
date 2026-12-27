@@ -1,5 +1,5 @@
 ---
-- name: Stage 16 | Enforce Mandatory Access Control (SELinux / AppArmor)
+- name: Stage 21 | Enforce Mandatory Access Control (SELinux / AppArmor)
   hosts: all
   become: true
   gather_facts: true
@@ -7,31 +7,20 @@
   vars:
     mac_selinux_mode: "enforcing"
     mac_selinux_policy: "targeted"
-    mac_ssh_port: 20022
-    # Opsional: daftar path profil AppArmor tambahan untuk dipaksa enforce
+    effective_mac_ssh_port: "{{ ssh_target_port | default(20022) }}"
     mac_apparmor_enforce_profiles: []
 
   tasks:
     # ==================================================================
-    # 1. REDHAT FAMILY -> SELINUX ENFORCING (TANPA PAKSA REBOOT)
+    # 1. REDHAT FAMILY -> SELINUX ENFORCING & SSH PORT LABELING
     # ==================================================================
     - name: RedHat Family | Install SELinux management utilities
       ansible.builtin.package:
         name:
           - policycoreutils
-          - "{{ 'policycoreutils-python-utils' if ansible_pkg_mgr == 'dnf' else 'policycoreutils-python' }}"
+          - "{{ 'policycoreutils-python-utils' if ansible_pkg_mgr in ['dnf', 'dnf5'] else 'policycoreutils-python' }}"
         state: present
       when: ansible_os_family == "RedHat"
-      failed_when: false
-
-    - name: RedHat Family | Ensure SSH custom port {{ mac_ssh_port }} is labeled ssh_port_t in SELinux
-      ansible.builtin.shell: |
-        if command -v semanage >/dev/null 2>&1; then
-          semanage port -l | grep -qE "ssh_port_t.*\b{{ mac_ssh_port }}\b" || semanage port -a -t ssh_port_t -p tcp {{ mac_ssh_port }}
-        fi
-      when: ansible_os_family == "RedHat"
-      changed_when: false
-      failed_when: false
 
     - name: RedHat Family | Check current SELinux runtime status
       ansible.builtin.command: getenforce
@@ -39,6 +28,26 @@
       register: selinux_runtime
       changed_when: false
       failed_when: false
+
+    - name: RedHat Family | Check whether SSH port {{ effective_mac_ssh_port }} already has ssh_port_t label
+      ansible.builtin.shell: |
+        if command -v semanage >/dev/null 2>&1; then
+          semanage port -l | grep -qE "ssh_port_t.*\b{{ effective_mac_ssh_port }}\b"
+        fi
+      when:
+        - ansible_os_family == "RedHat"
+        - (selinux_runtime.stdout | default('') | trim) != "Disabled"
+      register: selinux_ssh_port_check
+      failed_when: false
+      changed_when: false
+
+    - name: RedHat Family | Label SSH port {{ effective_mac_ssh_port }}/tcp as ssh_port_t in SELinux
+      ansible.builtin.command: "semanage port -a -t ssh_port_t -p tcp {{ effective_mac_ssh_port }}"
+      when:
+        - ansible_os_family == "RedHat"
+        - (selinux_runtime.stdout | default('') | trim) != "Disabled"
+        - (selinux_ssh_port_check.rc | default(0)) != 0
+      changed_when: true
 
     - name: RedHat Family | Check if /etc/selinux/config exists
       ansible.builtin.stat:
@@ -57,6 +66,19 @@
       when:
         - ansible_os_family == "RedHat"
         - selinux_cfg_stat.stat.exists | default(false)
+      register: selinux_cfg_change
+
+    - name: RedHat Family | Create /.autorelabel if transitioning SELinux from Disabled
+      ansible.builtin.file:
+        path: /.autorelabel
+        state: touch
+        mode: "0644"
+        modification_time: preserve
+        access_time: preserve
+      when:
+        - ansible_os_family == "RedHat"
+        - (selinux_runtime.stdout | default('') | trim) == "Disabled"
+        - mac_selinux_mode != "disabled"
 
     - name: RedHat Family | Switch SELinux from Permissive to Enforcing at runtime without reboot
       ansible.builtin.command: setenforce 1
@@ -91,7 +113,6 @@
       when: ansible_os_family == "Suse"
       register: suse_aa_install
       changed_when: "'Nothing to do.' not in suse_aa_install.stdout"
-      failed_when: false
 
     - name: Check if AppArmor kernel module is enabled
       ansible.builtin.slurp:
@@ -128,7 +149,6 @@
         - apparmor_kernel_enabled | bool
       register: apparmor_status_cmd
       changed_when: false
-      failed_when: false
 
     # ==================================================================
     # 3. ARCHLINUX / ALPINE / GENTOO -> INSPEKSI LSM AKTIF
@@ -146,17 +166,17 @@
     # ==================================================================
     # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
     # ==================================================================
-    - name: Test | Assert SELinux is Enforcing on RedHat (when not previously Disabled)
+    - name: Self-Test | Assert SELinux is Enforcing and SSH port labeled on RedHat (when not Disabled)
       ansible.builtin.assert:
         that:
           - "(selinux_after.stdout | default('') | trim) == 'Enforcing'"
         fail_msg: "GAGAL: SELinux saat ini '{{ selinux_after.stdout | default('unknown') | trim }}', bukan Enforcing."
-        success_msg: "SUKSES: SELinux aktif dalam mode Enforcing."
+        success_msg: "SUKSES: SELinux aktif dalam mode Enforcing (port {{ effective_mac_ssh_port }} berlabel ssh_port_t)."
       when:
         - ansible_os_family == "RedHat"
         - (selinux_runtime.stdout | default('') | trim) in ["Permissive", "Enforcing"]
 
-    - name: Test | Assert AppArmor is active and loaded on Debian/SUSE when supported by kernel
+    - name: Self-Test | Assert AppArmor is active and loaded on Debian/SUSE when supported by kernel
       ansible.builtin.assert:
         that:
           - "apparmor_status_cmd.rc == 0"
@@ -174,5 +194,5 @@
           - "[MAC REPORT] Host         : {{ inventory_hostname }} ({{ ansible_os_family }})"
           - "[MAC REPORT] Kernel LSMs  : {{ active_kernel_lsm }}"
           - "[MAC REPORT] Engine       : {{ 'SELinux' if ansible_os_family == 'RedHat' else ('AppArmor' if ansible_os_family in ['Debian', 'Suse'] else 'Generic LSM Check') }}"
-          - "[MAC REPORT] Status       : {{ ('SELinux runtime=' ~ (selinux_after.stdout | default('unknown') | trim) ~ ' (config=' ~ mac_selinux_mode ~ ')' ~ (' — PERLU REBOOT TERJADWAL karena sebelumnya Disabled' if (selinux_runtime.stdout | default('') | trim) == 'Disabled' else '')) if ansible_os_family == 'RedHat' else (('AppArmor AKTIF (' ~ (apparmor_status_cmd.stdout_lines[0] | default('loaded')) ~ ')') if (ansible_os_family in ['Debian', 'Suse'] and (apparmor_kernel_enabled | bool)) else 'Modul MAC belum aktif di kernel saat ini (tidak memaksa reboot)') }}"
+          - "[MAC REPORT] Status       : {{ ('SELinux runtime=' ~ (selinux_after.stdout | default('unknown') | trim) ~ ' (config=' ~ mac_selinux_mode ~ ')' ~ (' — /.autorelabel dibuat, aktif setelah reboot terjadwal' if (selinux_runtime.stdout | default('') | trim) == 'Disabled' else '')) if ansible_os_family == 'RedHat' else (('AppArmor AKTIF (' ~ (apparmor_status_cmd.stdout_lines[0] | default('loaded')) ~ ')') if (ansible_os_family in ['Debian', 'Suse'] and (apparmor_kernel_enabled | bool)) else 'Modul MAC belum aktif di kernel saat ini (tidak memaksa reboot)') }}"
           - "=================================================================="

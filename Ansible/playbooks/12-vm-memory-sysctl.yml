@@ -1,0 +1,77 @@
+---
+- name: Stage 12 | Configure VM Memory Tuning (sysctl)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    vm_swappiness: 10
+    vm_vfs_cache_pressure: 50
+
+  tasks:
+    - name: Detect container guest context
+      ansible.builtin.set_fact:
+        is_container_guest: >-
+          {{
+            (ansible_virtualization_role | default('') == 'guest') and
+            (ansible_virtualization_type | default('') in ['docker', 'lxc', 'podman', 'openvz', 'container'])
+          }}
+
+    - name: Ensure /etc/sysctl.d directory exists
+      ansible.builtin.file:
+        path: /etc/sysctl.d
+        state: directory
+        mode: "0755"
+      when: not (is_container_guest | bool)
+
+    - name: Deploy /etc/sysctl.d/98-infra-kit-memory.conf
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/98-infra-kit-memory.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          vm.swappiness = {{ vm_swappiness }}
+          vm.vfs_cache_pressure = {{ vm_vfs_cache_pressure }}
+      when: not (is_container_guest | bool)
+      notify: Reload VM memory sysctl
+
+    - name: OpenRC | Ensure sysctl boot service is enabled for persistence
+      ansible.builtin.service:
+        name: sysctl
+        enabled: true
+      when:
+        - not (is_container_guest | bool)
+        - ansible_service_mgr != "systemd"
+      failed_when: false
+
+    - name: Flush handlers to apply VM memory sysctl
+      ansible.builtin.meta: flush_handlers
+
+    - name: Self-Test | Check active vm.swappiness and vm.vfs_cache_pressure
+      ansible.builtin.command: sysctl vm.swappiness vm.vfs_cache_pressure
+      when: not (is_container_guest | bool)
+      register: final_vm_sysctl
+      changed_when: false
+
+    - name: Self-Test | Assert VM memory tuning is active (non-container)
+      ansible.builtin.assert:
+        that:
+          - "'vm.swappiness = ' ~ (vm_swappiness | string) in final_vm_sysctl.stdout"
+          - "'vm.vfs_cache_pressure = ' ~ (vm_vfs_cache_pressure | string) in final_vm_sysctl.stdout"
+        fail_msg: "GAGAL: Tuning memori belum sesuai! Output: {{ final_vm_sysctl.stdout }}"
+        success_msg: "SUKSES: vm.swappiness={{ vm_swappiness }} dan vm.vfs_cache_pressure={{ vm_vfs_cache_pressure }} aktif."
+      when: not (is_container_guest | bool)
+
+    - name: Self-Test Summary | Display VM Memory report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[VM MEMORY REPORT] Host      : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[VM MEMORY REPORT] Status    : {{ 'DILEWATI (Container Guest)' if (is_container_guest | bool) else 'AKTIF' }}"
+          - "[VM MEMORY REPORT] VM Sysctl : {{ final_vm_sysctl.stdout_lines if not (is_container_guest | bool) else ['N/A'] }}"
+          - "=================================================================="
+
+  handlers:
+    - name: Reload VM memory sysctl
+      ansible.builtin.command: sysctl -e -p /etc/sysctl.d/98-infra-kit-memory.conf
+      changed_when: true
