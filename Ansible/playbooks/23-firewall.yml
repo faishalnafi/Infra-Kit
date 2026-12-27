@@ -19,6 +19,10 @@
     effective_fw_cyberpanel: "{{ firewall_open_cyberpanel | default(false) | bool }}"
     effective_fw_tailscale: "{{ firewall_open_tailscale | default(false) | bool }}"
     effective_fw_wireguard: "{{ firewall_open_wireguard | default(false) | bool }}"
+    effective_fw_gitlab: "{{ firewall_open_gitlab | default(false) | bool }}"
+    effective_fw_gitlab_ssh: "{{ firewall_open_gitlab_ssh | default(false) | bool }}"
+    effective_fw_k8s: "{{ firewall_open_kubernetes | default(false) | bool }}"
+    effective_fw_k8s_nodeport: "{{ firewall_open_kubernetes_nodeport | default(false) | bool }}"
     effective_prom_port: "{{ prometheus_port | default(9090) | int }}"
     effective_ne_port: "{{ node_exporter_port | default(9100) | int }}"
     effective_grafana_port: "{{ grafana_http_port | default(3000) | int }}"
@@ -30,6 +34,9 @@
     effective_cyberpanel_port: "{{ cyberpanel_port | default(8090) | int }}"
     effective_tailscale_port: "{{ tailscale_port | default(41641) | int }}"
     effective_wireguard_port: "{{ wireguard_port | default(51820) | int }}"
+    effective_gitlab_swarm_http_port: "{{ gitlab_http_port | default(8929) | int }}"
+    effective_gitlab_os_http_port: "{{ gitlab_omnibus_http_port | default(80) | int }}"
+    effective_gitlab_ssh_port: "{{ gitlab_ssh_port | default(2224) | int }}"
 
   tasks:
     # ==================================================================
@@ -62,6 +69,9 @@
               + ([effective_dokploy_port] if effective_fw_dokploy else [])
               + ([effective_aapanel_port] if effective_fw_aapanel else [])
               + ([7080, effective_cyberpanel_port] if effective_fw_cyberpanel else [])
+              + ([effective_gitlab_swarm_http_port, effective_gitlab_os_http_port, 443] if effective_fw_gitlab else [])
+              + ([effective_gitlab_ssh_port] if effective_fw_gitlab_ssh else [])
+              + ([6443, 2379, 2380, 10250, 10257, 10259] if effective_fw_k8s else [])
               + (firewall_extra_tcp_ports | default([]))
             ) | map('int') | unique | sort
           }}
@@ -72,6 +82,7 @@
               + ([7946, 4789] if effective_fw_swarm else [])
               + ([effective_tailscale_port] if effective_fw_tailscale else [])
               + ([effective_wireguard_port] if effective_fw_wireguard else [])
+              + ([8472] if effective_fw_k8s else [])
               + (firewall_extra_udp_ports | default([]))
             ) | map('int') | unique | sort
           }}
@@ -122,6 +133,14 @@
         - ansible_os_family in ["Debian", "Archlinux"]
         - (effective_allowed_udp_ports | length) > 0
         - (ufw_current_status.stdout | default('') | regex_search('(?m)^' ~ (item | string) ~ '/udp\\b.*ALLOW')) is none
+      changed_when: true
+
+    - name: UFW | Allow Kubernetes NodePort TCP range (30000-32767)
+      ansible.builtin.command: "ufw allow 30000:32767/tcp"
+      when:
+        - ansible_os_family in ["Debian", "Archlinux"]
+        - effective_fw_k8s_nodeport | bool
+        - (ufw_current_status.stdout | default('') | regex_search('(?m)^30000:32767/tcp\\b.*ALLOW')) is none
       changed_when: true
 
     - name: UFW | Remove legacy port 22 rules once SSH is no longer listening on port 22
@@ -203,6 +222,15 @@
       register: fw_add_udp
       changed_when: true
 
+    - name: firewalld | Allow Kubernetes NodePort TCP range permanently (30000-32767)
+      ansible.builtin.command: "firewall-cmd --permanent --add-port=30000-32767/tcp"
+      when:
+        - ansible_os_family in ["RedHat", "Suse"]
+        - effective_fw_k8s_nodeport | bool
+        - ((fw_perm_current.stdout | default('')) | regex_search('(^|\\s|:)30000-32767/tcp(\\s|$)')) is none
+      register: fw_add_k8s_nodeport
+      changed_when: true
+
     - name: firewalld | Remove default ssh service and port 22 once SSH moved away from port 22
       ansible.builtin.shell: |
         changed=0
@@ -224,7 +252,7 @@
       ansible.builtin.command: firewall-cmd --reload
       when:
         - ansible_os_family in ["RedHat", "Suse"]
-        - (fw_add_tcp.changed | default(false)) or (fw_add_udp.changed | default(false)) or (fw_remove_22.changed | default(false))
+        - (fw_add_tcp.changed | default(false)) or (fw_add_udp.changed | default(false)) or (fw_add_k8s_nodeport.changed | default(false)) or (fw_remove_22.changed | default(false))
       changed_when: true
 
     # ==================================================================
@@ -258,6 +286,9 @@
               ip protocol icmp accept
               ip6 nexthdr icmpv6 accept
               tcp dport { {{ effective_allowed_tcp_ports | join(', ') }} } accept
+          {% if effective_fw_k8s_nodeport | bool %}
+              tcp dport 30000-32767 accept
+          {% endif %}
           {% if (effective_allowed_udp_ports | length) > 0 %}
               udp dport { {{ effective_allowed_udp_ports | join(', ') }} } accept
           {% endif %}
@@ -363,6 +394,14 @@
         success_msg: "SUKSES: Port UDP {{ item }} terbuka pada firewall ({{ fw_backend }})."
       loop: "{{ effective_allowed_udp_ports }}"
       when: (effective_allowed_udp_ports | length) > 0
+
+    - name: Self-Test | Assert Kubernetes NodePort range 30000-32767/tcp is open when enabled
+      ansible.builtin.assert:
+        that:
+          - "'30000' in fw_status_output"
+          - "'32767' in fw_status_output"
+        fail_msg: "GAGAL: Rentang NodePort 30000-32767/tcp belum terbuka pada firewall ({{ fw_backend }})."
+      when: effective_fw_k8s_nodeport | bool
 
     - name: Self-Test Summary | Display Firewall report in terminal
       ansible.builtin.debug:

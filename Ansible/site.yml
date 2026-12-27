@@ -1,14 +1,14 @@
 ---
 # Master Playbook (Modular 1 Playbook = 1 Perintah, Standar Korporasi)
 # Menjalankan seluruh tahapan baseline secara berurutan (Stage 1 s.d. Stage 26),
-# ditambah modul workload/panel/VPN/IaC/branding opt-in (Stage 27 s.d. Stage 40 dengan tag `never`):
+# ditambah modul workload/panel/VPN/IaC/branding/utility opt-in (Stage 27 s.d. Stage 44 dengan tag `never`):
 #  1-3.  Update OS, EPEL repo (RedHat), Unattended Upgrades
 #  4-8.  Timezone WIB, NTP Chrony, Hostname (opsional), Admin User & Sudo, SSH Public Key (opsional jika kosong)
 #  9-16. Monitoring CLI Tools + sysstat, TCP BBR, Kernel Sysctl, Swapfile, VM Memory, Journald, Logrotate, ulimit/file-max
 # 17.    QEMU Guest Agent (khusus VM KVM/QEMU)
 # 18-20. Observability: Node Exporter (semua host), Prometheus Server & Grafana ([monitoring])
 # 21-26. Security Lockdown: Auditd, MAC (SELinux/AppArmor), Firewall terpusat, Fail2ban, Lock Users, SSH Hardening (22 -> 20022)
-# 27-40. Opt-in (tag `never`): Docker, Docker Swarm, Portainer, Nginx Proxy Manager, Dokploy, aaPanel, CyberPanel, Tailscale, WireGuard Server, WireGuard Clients, Ansible, Terraform, Dynamic MOTD Dashboard, Pre-Login SSH/Console Banner
+# 27-44. Opt-in (tag `never`): Docker, Docker Swarm, Portainer, Nginx Proxy Manager, Dokploy, aaPanel, CyberPanel, Tailscale, WireGuard Server, WireGuard Clients, Ansible, Terraform, Dynamic MOTD Dashboard, Pre-Login SSH/Console Banner, Neofetch, GitLab Swarm, GitLab Omnibus OS, Kubernetes Cluster (kubeadm)
 #
 # Untuk menjalankan terpisah, panggil langsung file di folder playbooks/
 # atau gunakan --tags (mis. --tags ssh-key / --tags branding / --tags monitoring / --tags docker / --tags ansible,terraform).
@@ -194,3 +194,19 @@
 - name: Stage 40 | Configure Custom Pre-Login SSH & Console Banner (Opt-In)
   ansible.builtin.import_playbook: playbooks/40-login-banner.yml
   tags: [never, login-banner, branding]
+
+- name: Stage 41 | Install Neofetch (or Fallback Alternative) (Opt-In)
+  ansible.builtin.import_playbook: playbooks/41-neofetch.yml
+  tags: [never, neofetch]
+
+- name: Stage 42 | Deploy GitLab Server on Docker Swarm Stack (Opt-In)
+  ansible.builtin.import_playbook: playbooks/42-gitlab-swarm.yml
+  tags: [never, gitlab-swarm, gitlab]
+
+- name: Stage 43 | Install & Configure GitLab Omnibus Directly on Linux OS (Opt-In)
+  ansible.builtin.import_playbook: playbooks/43-gitlab-omnibus.yml
+  tags: [never, gitlab-os, gitlab]
+
+- name: Stage 44 | Install & Bootstrap Kubernetes Cluster (Opt-In)
+  ansible.builtin.import_playbook: playbooks/44-kubernetes.yml
+  tags: [never, kubernetes, k8s]
