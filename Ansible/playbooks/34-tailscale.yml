@@ -1,5 +1,5 @@
 ---
-- name: Stage 33 | Install & Configure Tailscale Mesh VPN (Opt-In, All 6 OS Families)
+- name: Stage 34 | Install & Configure Tailscale Mesh VPN (Opt-In, All 6 OS Families)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
@@ -276,7 +276,7 @@
           - "[TAILSCALE REPORT] Service       : {{ tailscale_service_name }} (ACTIVE)"
           - "[TAILSCALE REPORT] Backend State : {{ ts_status_after_json.get('BackendState', 'NeedsLogin') }}"
           - "[TAILSCALE REPORT] Tailscale IP  : {{ (ts_ipv4_cmd.stdout | default('') | trim) if (ts_ipv4_cmd is defined and ts_ipv4_cmd.stdout is defined) else 'Menunggu login (jalankan sudo tailscale up atau pass -e tailscale_auth_key=...)' }}"
-          - "[TAILSCALE REPORT] Firewall      : Dikelola terpusat di playbooks/22-firewall.yml (firewall_open_tailscale)"
+          - "[TAILSCALE REPORT] Firewall      : Dikelola terpusat di playbooks/23-firewall.yml (firewall_open_tailscale)"
           - "=================================================================="
 
   handlers:

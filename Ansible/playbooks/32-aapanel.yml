@@ -1,5 +1,5 @@
 ---
-- name: Stage 31 | Install & Verify aaPanel Hosting Control Panel (Opt-In)
+- name: Stage 32 | Install & Verify aaPanel Hosting Control Panel (Opt-In)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
@@ -163,5 +163,5 @@
           - "[AAPANEL REPORT] Info Akses     :"
           - "{{ aapanel_info_sanitized.stdout_lines | default(['Jalankan sudo bt 14 di server untuk melihat URL akses']) }}"
           - "[AAPANEL REPORT] Kredensial     : Disembunyikan demi keamanan. Jalankan 'sudo bt 14' / 'sudo bt 5' di server."
-          - "[AAPANEL REPORT] Firewall       : Dikelola terpusat di playbooks/22-firewall.yml (firewall_enable_web_ports & firewall_open_aapanel)"
+          - "[AAPANEL REPORT] Firewall       : Dikelola terpusat di playbooks/23-firewall.yml (firewall_enable_web_ports & firewall_open_aapanel)"
           - "=================================================================="

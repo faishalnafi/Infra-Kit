@@ -1,5 +1,5 @@
 ---
-- name: Stage 26 | Install & Configure Docker Engine + Compose Plugin (Opt-In, All 6 OS Families)
+- name: Stage 27 | Install & Configure Docker Engine + Compose Plugin (Opt-In, All 6 OS Families)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
@@ -8,7 +8,7 @@
     effective_docker_users: "{{ docker_users | default([primary_user | default('nafi')]) }}"
     docker_log_max_size: "50m"
     docker_log_max_file: "3"
-    # Catatan: Docker Swarm tidak mendukung live-restore=true (Stage 27 menonaktifkannya otomatis jika Swarm diinisialisasi)
+    # Catatan: Docker Swarm tidak mendukung live-restore=true (Stage 28 menonaktifkannya otomatis jika Swarm diinisialisasi)
     docker_live_restore: true
     docker_daemon_extra_config: {}
 

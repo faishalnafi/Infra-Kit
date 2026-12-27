@@ -1,5 +1,5 @@
 ---
-- name: Stage 28 | Install & Configure Portainer CE (Opt-In, Standalone or Swarm)
+- name: Stage 29 | Install & Configure Portainer CE (Opt-In, Standalone or Swarm)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
@@ -27,7 +27,7 @@
       ansible.builtin.assert:
         that:
           - "docker_bin_check.rc == 0"
-        fail_msg: "GAGAL: Docker Engine belum terpasang! Jalankan playbooks/26-docker.yml terlebih dahulu."
+        fail_msg: "GAGAL: Docker Engine belum terpasang! Jalankan playbooks/27-docker.yml terlebih dahulu."
         success_msg: "Prasyarat terpenuhi: Docker Engine terdeteksi."
 
     - name: Check current Docker Swarm state and manager role
@@ -254,5 +254,5 @@
           - "[PORTAINER REPORT] Image    : {{ portainer_image }}"
           - "[PORTAINER REPORT] Version  : {{ portainer_status_api.json.Version | default('running') if (portainer_status_api is defined and portainer_status_api.json is defined) else 'agent-only worker' }}"
           - "[PORTAINER REPORT] UI URL   : https://{{ effective_portainer_bind }}:{{ effective_portainer_https_port }}"
-          - "[PORTAINER REPORT] Firewall : Dikelola terpusat di playbooks/22-firewall.yml (firewall_open_portainer)"
+          - "[PORTAINER REPORT] Firewall : Dikelola terpusat di playbooks/23-firewall.yml (firewall_open_portainer)"
           - "=================================================================="

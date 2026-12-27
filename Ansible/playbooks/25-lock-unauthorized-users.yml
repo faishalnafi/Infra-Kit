@@ -1,5 +1,5 @@
 ---
-- name: Stage 24 | Lock Root & Disable Non-Whitelisted Interactive Users
+- name: Stage 25 | Lock Root & Disable Non-Whitelisted Interactive Users
   hosts: all
   become: true
   gather_facts: true

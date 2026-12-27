@@ -1,5 +1,5 @@
 ---
-- name: Stage 32 | Install & Verify CyberPanel OpenLiteSpeed (Opt-In)
+- name: Stage 33 | Install & Verify CyberPanel OpenLiteSpeed (Opt-In)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
@@ -159,5 +159,5 @@
           - "[CYBERPANEL REPORT] Web Server : {{ cyberpanel_webserver | upper }} (lscpd + lshttpd/lsws AKTIF)"
           - "[CYBERPANEL REPORT] Panel URL  : https://{{ ansible_host | default(inventory_hostname) }}:{{ effective_cyberpanel_port }} (HTTP {{ cyberpanel_http_check.status }})"
           - "[CYBERPANEL REPORT] Kredensial : {{ 'Password kustom diterapkan' if ((cyberpanel_admin_password | length) > 0) else 'Password acak tersimpan di /root/.litespeed_password pada server' }}"
-          - "[CYBERPANEL REPORT] Firewall   : Dikelola terpusat di playbooks/22-firewall.yml (firewall_enable_web_ports & firewall_open_cyberpanel)"
+          - "[CYBERPANEL REPORT] Firewall   : Dikelola terpusat di playbooks/23-firewall.yml (firewall_enable_web_ports & firewall_open_cyberpanel)"
           - "=================================================================="

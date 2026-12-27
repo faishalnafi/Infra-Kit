@@ -1,5 +1,5 @@
 ---
-- name: Stage 22 | Configure Centralized Host Firewall (Default-Deny, Anti-Lockout)
+- name: Stage 23 | Configure Centralized Host Firewall (Default-Deny, Anti-Lockout)
   hosts: all
   become: true
   gather_facts: true

@@ -1,5 +1,5 @@
 ---
-- name: Stage 35 | Install, Configure & Auto-Connect WireGuard Clients (Opt-In, All 6 OS Families)
+- name: Stage 36 | Install, Configure & Auto-Connect WireGuard Clients (Opt-In, All 6 OS Families)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
@@ -192,7 +192,7 @@
           - "(resolved_wg_server_endpoint | length) > 0"
           - "(resolved_wg_client_address | length) > 0"
         fail_msg: >-
-          GAGAL: Metadata server WireGuard belum tersedia. Jalankan playbooks/34-wireguard-server.yml terlebih dahulu
+          GAGAL: Metadata server WireGuard belum tersedia. Jalankan playbooks/35-wireguard-server.yml terlebih dahulu
           atau set -e "wireguard_server_public_key=... wireguard_server_endpoint=<IP>:51820".
         success_msg: "Server endpoint terdeteksi: {{ resolved_wg_server_endpoint }} (client IP: {{ resolved_wg_client_address }})."
 

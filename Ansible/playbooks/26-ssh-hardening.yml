@@ -1,5 +1,5 @@
 ---
-- name: Stage 25 | SSH Hardening (CIS) & Safe 3-Phase Port Migration (22 -> 20022)
+- name: Stage 26 | SSH Hardening (CIS) & Safe 3-Phase Port Migration (22 -> 20022)
   hosts: all
   become: true
   gather_facts: true
@@ -57,7 +57,7 @@
       ansible.builtin.assert:
         that:
           - "selinux_preflight.rc == 0"
-        fail_msg: "GAGAL (Anti-Lockout): SELinux Enforcing dan port {{ effective_ssh_port }} belum berlabel ssh_port_t. Jalankan playbooks/21-mac-security.yml terlebih dahulu!"
+        fail_msg: "GAGAL (Anti-Lockout): SELinux Enforcing dan port {{ effective_ssh_port }} belum berlabel ssh_port_t. Jalankan playbooks/22-mac-security.yml terlebih dahulu!"
       when: ansible_os_family == "RedHat"
 
     - name: Preflight check whether an active firewall already permits SSH port {{ effective_ssh_port }}
@@ -79,7 +79,7 @@
       ansible.builtin.assert:
         that:
           - "firewall_preflight.rc == 0"
-        fail_msg: "GAGAL (Anti-Lockout): Firewall host aktif tetapi port {{ effective_ssh_port }}/tcp belum diizinkan. Jalankan playbooks/22-firewall.yml terlebih dahulu!"
+        fail_msg: "GAGAL (Anti-Lockout): Firewall host aktif tetapi port {{ effective_ssh_port }}/tcp belum diizinkan. Jalankan playbooks/23-firewall.yml terlebih dahulu!"
 
     # ==================================================================
     # 2. DISABLE SYSTEMD SSH.SOCKET (FIX UBUNTU 24.04+ SOCKET ACTIVATION)

@@ -1,5 +1,5 @@
 ---
-- name: Stage 17 | Install & Configure Prometheus Node Exporter (All Target Hosts)
+- name: Stage 18 | Install & Configure Prometheus Node Exporter (All Target Hosts)
   hosts: all
   become: true
   gather_facts: true
@@ -224,7 +224,7 @@
           - "[NODE EXPORTER REPORT] Host       : {{ inventory_hostname }} ({{ ansible_os_family }})"
           - "[NODE EXPORTER REPORT] Version    : v{{ effective_ne_version }} (arch={{ ne_arch }})"
           - "[NODE EXPORTER REPORT] Listen URL : http://{{ effective_ne_bind_host }}:{{ effective_ne_port }}/metrics"
-          - "[NODE EXPORTER REPORT] Firewall   : Dikelola terpusat di playbooks/22-firewall.yml"
+          - "[NODE EXPORTER REPORT] Firewall   : Dikelola terpusat di playbooks/23-firewall.yml"
           - "=================================================================="
 
   handlers:

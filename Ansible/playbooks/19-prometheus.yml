@@ -1,5 +1,5 @@
 ---
-- name: Stage 18 | Install & Configure Prometheus Server (Monitoring Hosts)
+- name: Stage 19 | Install & Configure Prometheus Server (Monitoring Hosts)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
@@ -299,7 +299,7 @@
           - "[PROMETHEUS REPORT] TSDB Retention : {{ prometheus_retention_time }}"
           - "[PROMETHEUS REPORT] Promtool Check : OK"
           - "[PROMETHEUS REPORT] Active Targets : {{ (prom_targets.json.data.activeTargets | default([])) | length }}"
-          - "[PROMETHEUS REPORT] Firewall       : Dikelola terpusat di playbooks/22-firewall.yml"
+          - "[PROMETHEUS REPORT] Firewall       : Dikelola terpusat di playbooks/23-firewall.yml"
           - "=================================================================="
 
   handlers:

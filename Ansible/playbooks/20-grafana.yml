@@ -1,5 +1,5 @@
 ---
-- name: Stage 19 | Install & Configure Grafana OSS (Monitoring Hosts)
+- name: Stage 20 | Install & Configure Grafana OSS (Monitoring Hosts)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
@@ -355,7 +355,7 @@
           - "[GRAFANA REPORT] Listen URL            : http://{{ effective_grafana_addr }}:{{ effective_grafana_port }}"
           - "[GRAFANA REPORT] Config File           : {{ grafana_config_path }}"
           - "[GRAFANA REPORT] Prometheus Datasource : {{ effective_grafana_prom_url if (grafana_provision_prometheus | bool) else 'NONAKTIF' }}"
-          - "[GRAFANA REPORT] Firewall              : Dikelola terpusat di playbooks/22-firewall.yml"
+          - "[GRAFANA REPORT] Firewall              : Dikelola terpusat di playbooks/23-firewall.yml"
           - "=================================================================="
 
   handlers:

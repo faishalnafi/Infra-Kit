@@ -1,5 +1,5 @@
 ---
-- name: Stage 20 | Install & Configure Auditd (CIS Baseline & Log Rotation)
+- name: Stage 21 | Install & Configure Auditd (CIS Baseline & Log Rotation)
   hosts: all
   become: true
   gather_facts: true

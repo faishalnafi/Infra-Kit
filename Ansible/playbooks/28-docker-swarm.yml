@@ -1,5 +1,5 @@
 ---
-- name: Stage 27 | Initialize & Join Docker Swarm Cluster (Opt-In)
+- name: Stage 28 | Initialize & Join Docker Swarm Cluster (Opt-In)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
@@ -24,7 +24,7 @@
       ansible.builtin.assert:
         that:
           - "docker_bin_check.rc == 0"
-        fail_msg: "GAGAL: Docker Engine belum terpasang! Jalankan playbooks/26-docker.yml terlebih dahulu."
+        fail_msg: "GAGAL: Docker Engine belum terpasang! Jalankan playbooks/27-docker.yml terlebih dahulu."
         success_msg: "Prasyarat terpenuhi: Docker Engine terdeteksi di {{ docker_bin_check.stdout | trim }}."
 
     - name: Preflight check host firewall when forming multi-node Swarm cluster
@@ -45,7 +45,7 @@
       ansible.builtin.assert:
         that:
           - "swarm_fw_preflight.rc == 0"
-        fail_msg: "GAGAL: Firewall aktif pada cluster multi-node tetapi port Swarm (2377/tcp, 7946/tcp+udp, 4789/udp) belum dibuka. Jalankan playbooks/22-firewall.yml -e 'firewall_open_docker_swarm=true' terlebih dahulu!"
+        fail_msg: "GAGAL: Firewall aktif pada cluster multi-node tetapi port Swarm (2377/tcp, 7946/tcp+udp, 4789/udp) belum dibuka. Jalankan playbooks/23-firewall.yml -e 'firewall_open_docker_swarm=true' terlebih dahulu!"
       when: (ansible_play_hosts | length) > 1
 
     - name: Ensure Docker service is started and enabled
@@ -194,7 +194,7 @@
           - "[DOCKER SWARM REPORT] Role            : {{ 'Primary Manager' if (swarm_is_primary_manager | bool) else ('Manager' if (swarm_is_manager | bool) else 'Worker') }}"
           - "[DOCKER SWARM REPORT] Advertise Addr  : {{ swarm_advertise_addr }}"
           - "[DOCKER SWARM REPORT] Swarm State     : {{ swarm_state_after.stdout | trim }}"
-          - "[DOCKER SWARM REPORT] Firewall        : Dikelola terpusat di playbooks/22-firewall.yml (firewall_open_docker_swarm)"
+          - "[DOCKER SWARM REPORT] Firewall        : Dikelola terpusat di playbooks/23-firewall.yml (firewall_open_docker_swarm)"
           - "[DOCKER SWARM REPORT] Cluster Nodes   :"
           - "{{ swarm_node_ls.stdout_lines if (swarm_is_manager | bool) else ['Lihat ringkasan node pada Primary Manager: ' ~ swarm_primary_manager] }}"
           - "=================================================================="

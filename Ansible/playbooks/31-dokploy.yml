@@ -1,5 +1,5 @@
 ---
-- name: Stage 30 | Install & Configure Dokploy (Opt-In, Docker Swarm PaaS)
+- name: Stage 31 | Install & Configure Dokploy (Opt-In, Docker Swarm PaaS)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
@@ -154,7 +154,7 @@
           - "[DOKPLOY REPORT] Host           : {{ inventory_hostname }} ({{ ansible_distribution }})"
           - "[DOKPLOY REPORT] Advertise Addr : {{ dokploy_advertise_addr }}"
           - "[DOKPLOY REPORT] UI Access      : http://{{ effective_dokploy_bind }}:{{ effective_dokploy_port }} (HTTP {{ dokploy_http_check.status }})"
-          - "[DOKPLOY REPORT] Firewall       : Dikelola terpusat di playbooks/22-firewall.yml (firewall_enable_web_ports & firewall_open_dokploy)"
+          - "[DOKPLOY REPORT] Firewall       : Dikelola terpusat di playbooks/23-firewall.yml (firewall_enable_web_ports & firewall_open_dokploy)"
           - "[DOKPLOY REPORT] Swarm Services :"
           - "{{ dokploy_services_cmd.stdout_lines }}"
           - "=================================================================="

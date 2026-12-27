@@ -1,17 +1,17 @@
 ---
 # Master Playbook (Modular 1 Playbook = 1 Perintah, Standar Korporasi)
-# Menjalankan seluruh tahapan baseline secara berurutan (Stage 1 s.d. Stage 25),
-# ditambah modul workload/panel/VPN opt-in (Stage 26 s.d. Stage 35 dengan tag `never`):
+# Menjalankan seluruh tahapan baseline secara berurutan (Stage 1 s.d. Stage 26),
+# ditambah modul workload/panel/VPN/IaC opt-in (Stage 27 s.d. Stage 38 dengan tag `never`):
 #  1-3.  Update OS, EPEL repo (RedHat), Unattended Upgrades
-#  4-7.  Timezone WIB, NTP Chrony, Hostname (opsional), Admin User & Sudo
-#  8-15. Monitoring CLI Tools + sysstat, TCP BBR, Kernel Sysctl, Swapfile, VM Memory, Journald, Logrotate, ulimit/file-max
-# 16.    QEMU Guest Agent (khusus VM KVM/QEMU)
-# 17-19. Observability: Node Exporter (semua host), Prometheus Server & Grafana ([monitoring])
-# 20-25. Security Lockdown: Auditd, MAC (SELinux/AppArmor), Firewall terpusat, Fail2ban, Lock Users, SSH Hardening (22 -> 20022)
-# 26-37. Opt-in (tag `never`): Docker, Docker Swarm, Portainer, Nginx Proxy Manager, Dokploy, aaPanel, CyberPanel, Tailscale, WireGuard Server, WireGuard Clients, Ansible, Terraform
+#  4-8.  Timezone WIB, NTP Chrony, Hostname (opsional), Admin User & Sudo, SSH Public Key (opsional jika kosong)
+#  9-16. Monitoring CLI Tools + sysstat, TCP BBR, Kernel Sysctl, Swapfile, VM Memory, Journald, Logrotate, ulimit/file-max
+# 17.    QEMU Guest Agent (khusus VM KVM/QEMU)
+# 18-20. Observability: Node Exporter (semua host), Prometheus Server & Grafana ([monitoring])
+# 21-26. Security Lockdown: Auditd, MAC (SELinux/AppArmor), Firewall terpusat, Fail2ban, Lock Users, SSH Hardening (22 -> 20022)
+# 27-38. Opt-in (tag `never`): Docker, Docker Swarm, Portainer, Nginx Proxy Manager, Dokploy, aaPanel, CyberPanel, Tailscale, WireGuard Server, WireGuard Clients, Ansible, Terraform
 #
 # Untuk menjalankan terpisah, panggil langsung file di folder playbooks/
-# atau gunakan --tags (mis. --tags monitoring / --tags docker / --tags ansible,terraform).
+# atau gunakan --tags (mis. --tags ssh-key / --tags monitoring / --tags docker / --tags ansible,terraform).
 
 - name: Stage 1 | Update Linux Servers (All 6 OS Families)
   ansible.builtin.import_playbook: playbooks/01-update-linux.yml
@@ -42,122 +42,133 @@
   ansible.builtin.import_playbook: playbooks/07-create-sudo-user.yml
   tags: [baseline, users, sudo]
 
-- name: Stage 8 | Install System Monitoring Tools & Configure sysstat
-  ansible.builtin.import_playbook: playbooks/08-install-monitoring-tools.yml
+- name: Stage 8 | Add & Verify SSH Public Key(s) (Optional in site.yml if unconfigured)
+  ansible.builtin.import_playbook: playbooks/08-add-ssh-key.yml
+  when: >-
+    (site_require_ssh_key | default(false) | bool) or
+    ((primary_user_ssh_pubkey | default('', true) | string | trim | length) > 0) or
+    ((ssh_public_key | default('', true) | string | trim | length) > 0) or
+    ((ssh_public_keys | default([], true) | length) > 0) or
+    ((ssh_public_key_file | default('', true) | string | trim | length) > 0) or
+    ((ssh_public_key_files | default([], true) | length) > 0)
+  tags: [baseline, ssh-key]
+
+- name: Stage 9 | Install System Monitoring Tools & Configure sysstat
+  ansible.builtin.import_playbook: playbooks/09-install-monitoring-tools.yml
   tags: [tools, sysstat]
 
-- name: Stage 9 | Enable Kernel TCP BBR Congestion Control
-  ansible.builtin.import_playbook: playbooks/09-kernel-bbr.yml
+- name: Stage 10 | Enable Kernel TCP BBR Congestion Control
+  ansible.builtin.import_playbook: playbooks/10-kernel-bbr.yml
   tags: [kernel, bbr]
 
-- name: Stage 10 | Apply Kernel & Network Stack Hardening (sysctl)
-  ansible.builtin.import_playbook: playbooks/10-kernel-sysctl-hardening.yml
+- name: Stage 11 | Apply Kernel & Network Stack Hardening (sysctl)
+  ansible.builtin.import_playbook: playbooks/11-kernel-sysctl-hardening.yml
   tags: [kernel, sysctl, security]
 
-- name: Stage 11 | Configure Emergency Swapfile
-  ansible.builtin.import_playbook: playbooks/11-swapfile.yml
+- name: Stage 12 | Configure Emergency Swapfile
+  ansible.builtin.import_playbook: playbooks/12-swapfile.yml
   tags: [storage, swap]
 
-- name: Stage 12 | Configure VM Memory Tuning (sysctl)
-  ansible.builtin.import_playbook: playbooks/12-vm-memory-sysctl.yml
+- name: Stage 13 | Configure VM Memory Tuning (sysctl)
+  ansible.builtin.import_playbook: playbooks/13-vm-memory-sysctl.yml
   tags: [kernel, memory]
 
-- name: Stage 13 | Configure systemd-journald Storage & Retention Limits
-  ansible.builtin.import_playbook: playbooks/13-journald-limits.yml
+- name: Stage 14 | Configure systemd-journald Storage & Retention Limits
+  ansible.builtin.import_playbook: playbooks/14-journald-limits.yml
   tags: [logging, journald]
 
-- name: Stage 14 | Install & Configure Logrotate
-  ansible.builtin.import_playbook: playbooks/14-logrotate.yml
+- name: Stage 15 | Install & Configure Logrotate
+  ansible.builtin.import_playbook: playbooks/15-logrotate.yml
   tags: [logging, logrotate]
 
-- name: Stage 15 | Configure System Open Files Limits (ulimit nofile & fs.file-max)
-  ansible.builtin.import_playbook: playbooks/15-ulimit-nofile.yml
+- name: Stage 16 | Configure System Open Files Limits (ulimit nofile & fs.file-max)
+  ansible.builtin.import_playbook: playbooks/16-ulimit-nofile.yml
   tags: [kernel, ulimit]
 
-- name: Stage 16 | Install & Enable QEMU Guest Agent (KVM/QEMU VMs)
-  ansible.builtin.import_playbook: playbooks/16-qemu-guest-agent.yml
+- name: Stage 17 | Install & Enable QEMU Guest Agent (KVM/QEMU VMs)
+  ansible.builtin.import_playbook: playbooks/17-qemu-guest-agent.yml
   tags: [virtualization, qemu-guest-agent]
 
-- name: Stage 17 | Install & Configure Prometheus Node Exporter (All Target Hosts)
-  ansible.builtin.import_playbook: playbooks/17-node-exporter.yml
+- name: Stage 18 | Install & Configure Prometheus Node Exporter (All Target Hosts)
+  ansible.builtin.import_playbook: playbooks/18-node-exporter.yml
   tags: [monitoring, node-exporter]
 
-- name: Stage 18 | Install & Configure Prometheus Server (Monitoring Hosts)
-  ansible.builtin.import_playbook: playbooks/18-prometheus.yml
+- name: Stage 19 | Install & Configure Prometheus Server (Monitoring Hosts)
+  ansible.builtin.import_playbook: playbooks/19-prometheus.yml
   when: "(groups.get('monitoring', []) | length == 0) or (inventory_hostname in groups.get('monitoring', []))"
   tags: [monitoring, prometheus]
 
-- name: Stage 19 | Install & Configure Grafana OSS (Monitoring Hosts)
-  ansible.builtin.import_playbook: playbooks/19-grafana.yml
+- name: Stage 20 | Install & Configure Grafana OSS (Monitoring Hosts)
+  ansible.builtin.import_playbook: playbooks/20-grafana.yml
   when: "(groups.get('monitoring', []) | length == 0) or (inventory_hostname in groups.get('monitoring', []))"
   tags: [monitoring, grafana]
 
-- name: Stage 20 | Install & Configure Auditd (CIS Baseline & Log Rotation)
-  ansible.builtin.import_playbook: playbooks/20-auditd.yml
+- name: Stage 21 | Install & Configure Auditd (CIS Baseline & Log Rotation)
+  ansible.builtin.import_playbook: playbooks/21-auditd.yml
   tags: [security, auditd]
 
-- name: Stage 21 | Enforce Mandatory Access Control (SELinux / AppArmor)
-  ansible.builtin.import_playbook: playbooks/21-mac-security.yml
+- name: Stage 22 | Enforce Mandatory Access Control (SELinux / AppArmor)
+  ansible.builtin.import_playbook: playbooks/22-mac-security.yml
   tags: [security, mac]
 
-- name: Stage 22 | Configure Centralized Host Firewall (Default-Deny)
-  ansible.builtin.import_playbook: playbooks/22-firewall.yml
+- name: Stage 23 | Configure Centralized Host Firewall (Default-Deny)
+  ansible.builtin.import_playbook: playbooks/23-firewall.yml
   tags: [security, firewall]
 
-- name: Stage 23 | Install & Configure Fail2ban Intrusion Prevention
-  ansible.builtin.import_playbook: playbooks/23-fail2ban.yml
+- name: Stage 24 | Install & Configure Fail2ban Intrusion Prevention
+  ansible.builtin.import_playbook: playbooks/24-fail2ban.yml
   tags: [security, fail2ban]
 
-- name: Stage 24 | Lock Root & Disable Non-Whitelisted Interactive Users
-  ansible.builtin.import_playbook: playbooks/24-lock-unauthorized-users.yml
+- name: Stage 25 | Lock Root & Disable Non-Whitelisted Interactive Users
+  ansible.builtin.import_playbook: playbooks/25-lock-unauthorized-users.yml
   tags: [security, lock-users]
 
-- name: Stage 25 | SSH Hardening (CIS) & Safe Port Migration (22 -> 20022)
-  ansible.builtin.import_playbook: playbooks/25-ssh-hardening.yml
+- name: Stage 26 | SSH Hardening (CIS) & Safe Port Migration (22 -> 20022)
+  ansible.builtin.import_playbook: playbooks/26-ssh-hardening.yml
   tags: [security, ssh]
 
 # ------------------------------------------------------------------
 # Modul Workload & Panel Opsional (tag `never`: hanya jalan jika dipanggil eksplisit)
 # ------------------------------------------------------------------
-- name: Stage 26 | Install & Configure Docker Engine + Compose Plugin (Opt-In)
-  ansible.builtin.import_playbook: playbooks/26-docker.yml
+- name: Stage 27 | Install & Configure Docker Engine + Compose Plugin (Opt-In)
+  ansible.builtin.import_playbook: playbooks/27-docker.yml
   tags: [never, docker]
 
-- name: Stage 27 | Initialize & Join Docker Swarm Cluster (Opt-In)
-  ansible.builtin.import_playbook: playbooks/27-docker-swarm.yml
+- name: Stage 28 | Initialize & Join Docker Swarm Cluster (Opt-In)
+  ansible.builtin.import_playbook: playbooks/28-docker-swarm.yml
   tags: [never, docker-swarm]
 
-- name: Stage 28 | Install & Configure Portainer CE (Opt-In)
-  ansible.builtin.import_playbook: playbooks/28-portainer.yml
+- name: Stage 29 | Install & Configure Portainer CE (Opt-In)
+  ansible.builtin.import_playbook: playbooks/29-portainer.yml
   tags: [never, portainer]
 
-- name: Stage 29 | Install & Configure Nginx Proxy Manager (Opt-In)
-  ansible.builtin.import_playbook: playbooks/29-nginx-proxy-manager.yml
+- name: Stage 30 | Install & Configure Nginx Proxy Manager (Opt-In)
+  ansible.builtin.import_playbook: playbooks/30-nginx-proxy-manager.yml
   tags: [never, nginx-proxy-manager]
 
-- name: Stage 30 | Install & Configure Dokploy PaaS (Opt-In)
-  ansible.builtin.import_playbook: playbooks/30-dokploy.yml
+- name: Stage 31 | Install & Configure Dokploy PaaS (Opt-In)
+  ansible.builtin.import_playbook: playbooks/31-dokploy.yml
   tags: [never, dokploy]
 
-- name: Stage 31 | Install & Verify aaPanel Hosting Control Panel (Opt-In)
-  ansible.builtin.import_playbook: playbooks/31-aapanel.yml
+- name: Stage 32 | Install & Verify aaPanel Hosting Control Panel (Opt-In)
+  ansible.builtin.import_playbook: playbooks/32-aapanel.yml
   tags: [never, aapanel]
 
-- name: Stage 32 | Install & Verify CyberPanel OpenLiteSpeed (Opt-In)
-  ansible.builtin.import_playbook: playbooks/32-cyberpanel.yml
+- name: Stage 33 | Install & Verify CyberPanel OpenLiteSpeed (Opt-In)
+  ansible.builtin.import_playbook: playbooks/33-cyberpanel.yml
   tags: [never, cyberpanel]
 
-- name: Stage 33 | Install & Configure Tailscale Mesh VPN (Opt-In)
-  ansible.builtin.import_playbook: playbooks/33-tailscale.yml
+- name: Stage 34 | Install & Configure Tailscale Mesh VPN (Opt-In)
+  ansible.builtin.import_playbook: playbooks/34-tailscale.yml
   tags: [never, tailscale]
 
-- name: Stage 34 | Install & Configure WireGuard VPN Server (Opt-In)
-  ansible.builtin.import_playbook: playbooks/34-wireguard-server.yml
+- name: Stage 35 | Install & Configure WireGuard VPN Server (Opt-In)
+  ansible.builtin.import_playbook: playbooks/35-wireguard-server.yml
   when: "(groups.get('wireguard_server', []) | length == 0) or (inventory_hostname in groups.get('wireguard_server', []))"
   tags: [never, wireguard-server]
 
-- name: Stage 35 | Install, Configure & Auto-Connect WireGuard Clients (Opt-In)
-  ansible.builtin.import_playbook: playbooks/35-wireguard-clients.yml
+- name: Stage 36 | Install, Configure & Auto-Connect WireGuard Clients (Opt-In)
+  ansible.builtin.import_playbook: playbooks/36-wireguard-clients.yml
   when: >-
     (
       (groups.get('wireguard_clients', []) | length > 0) and
@@ -168,10 +179,10 @@
     )
   tags: [never, wireguard-clients]
 
-- name: Stage 36 | Install & Verify Ansible Control Node Tooling (Opt-In)
-  ansible.builtin.import_playbook: playbooks/36-ansible.yml
+- name: Stage 37 | Install & Verify Ansible Control Node Tooling (Opt-In)
+  ansible.builtin.import_playbook: playbooks/37-ansible.yml
   tags: [never, ansible]
 
-- name: Stage 37 | Install & Verify HashiCorp Terraform CLI (Opt-In)
-  ansible.builtin.import_playbook: playbooks/37-terraform.yml
+- name: Stage 38 | Install & Verify HashiCorp Terraform CLI (Opt-In)
+  ansible.builtin.import_playbook: playbooks/38-terraform.yml
   tags: [never, terraform]

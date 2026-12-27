@@ -1,5 +1,5 @@
 ---
-- name: Stage 29 | Install & Configure Nginx Proxy Manager (Opt-In, Docker Compose)
+- name: Stage 30 | Install & Configure Nginx Proxy Manager (Opt-In, Docker Compose)
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
@@ -37,7 +37,7 @@
       ansible.builtin.assert:
         that:
           - "docker_compose_prereq.rc == 0"
-        fail_msg: "GAGAL: Docker Engine / Docker Compose v2 belum terpasang! Jalankan playbooks/26-docker.yml terlebih dahulu."
+        fail_msg: "GAGAL: Docker Engine / Docker Compose v2 belum terpasang! Jalankan playbooks/27-docker.yml terlebih dahulu."
         success_msg: "Prasyarat terpenuhi: Docker Engine & Docker Compose v2 aktif."
 
     - name: Validate database configuration for Nginx Proxy Manager
@@ -205,5 +205,5 @@
           - "[NPM REPORT] Proxy Ports   : {{ npm_http_port }}/tcp (HTTP), {{ npm_https_port }}/tcp (HTTPS)"
           - "[NPM REPORT] Admin UI URL  : http://{{ effective_npm_admin_bind }}:{{ effective_npm_admin_port }}"
           - "[NPM REPORT] API Version   : {{ npm_api_health.json.version.major | default('?') }}.{{ npm_api_health.json.version.minor | default('?') }}.{{ npm_api_health.json.version.revision | default('?') }} (setup={{ npm_api_health.json.setup | default('unknown') }})"
-          - "[NPM REPORT] Firewall      : Dikelola terpusat di playbooks/22-firewall.yml (firewall_enable_web_ports & firewall_open_npm_admin)"
+          - "[NPM REPORT] Firewall      : Dikelola terpusat di playbooks/23-firewall.yml (firewall_enable_web_ports & firewall_open_npm_admin)"
           - "=================================================================="

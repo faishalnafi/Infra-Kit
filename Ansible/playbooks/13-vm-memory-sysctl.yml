@@ -1,5 +1,5 @@
 ---
-- name: Stage 12 | Configure VM Memory Tuning (sysctl)
+- name: Stage 13 | Configure VM Memory Tuning (sysctl)
   hosts: all
   become: true
   gather_facts: true

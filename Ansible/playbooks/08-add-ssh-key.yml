@@ -1,0 +1,257 @@
+---
+- name: Stage 8 | Add & Verify SSH Public Key(s) for Target User
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_ssh_key_user: "{{ ssh_key_user | default(primary_user | default('nafi', true), true) | string | trim }}"
+    effective_primary_ssh_pubkey: "{{ primary_user_ssh_pubkey | default('', true) | string }}"
+    effective_ssh_public_key: "{{ ssh_public_key | default('', true) | string }}"
+    effective_ssh_public_keys: "{{ ssh_public_keys | default([], true) }}"
+    effective_ssh_public_key_file: "{{ ssh_public_key_file | default('', true) | string }}"
+    effective_ssh_public_key_files: "{{ ssh_public_key_files | default([], true) }}"
+    effective_ssh_key_exclusive: "{{ ssh_key_exclusive | default(false) | bool }}"
+    ssh_pubkey_regex: '^(?:[^\s"]+(?:"[^"]*"[^\s"]*)*\s+)?(?:ssh-(?:ed25519|rsa|dss)(?:-cert-v01@openssh\.com)?|ecdsa-sha2-nistp(?:256|384|521)(?:-cert-v01@openssh\.com)?|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+/=]{16,}(?:\s+.*)?$'
+    ssh_type_and_blob_regex: '(?:ssh-(?:ed25519|rsa|dss)(?:-cert-v01@openssh\.com)?|ecdsa-sha2-nistp(?:256|384|521)(?:-cert-v01@openssh\.com)?|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+/=]{16,}'
+
+  tasks:
+    # ==================================================================
+    # 1. PREFLIGHT: VALIDASI USER TARGET & HOME DIRECTORY
+    # ==================================================================
+    - name: Validate ssh_key_user is non-empty and POSIX-safe
+      ansible.builtin.assert:
+        that:
+          - "(effective_ssh_key_user | length) > 0"
+          - "effective_ssh_key_user is match('^[a-zA-Z_][a-zA-Z0-9._-]*$')"
+        fail_msg: "GAGAL: ssh_key_user '{{ effective_ssh_key_user }}' tidak valid atau kosong."
+
+    - name: Inspect /etc/passwd on target host
+      ansible.builtin.getent:
+        database: passwd
+
+    - name: Assert target user '{{ effective_ssh_key_user }}' exists on target host
+      ansible.builtin.assert:
+        that:
+          - "effective_ssh_key_user in getent_passwd"
+        fail_msg: "GAGAL: User '{{ effective_ssh_key_user }}' belum ada di {{ inventory_hostname }}. Jalankan playbooks/07-create-sudo-user.yml atau buat user tersebut terlebih dahulu."
+
+    - name: Derive home directory, shell, and authorized_keys path for '{{ effective_ssh_key_user }}'
+      ansible.builtin.set_fact:
+        target_user_home_dir: "{{ getent_passwd[effective_ssh_key_user][4] }}"
+        target_user_shell: "{{ getent_passwd[effective_ssh_key_user][5] }}"
+        target_user_ssh_dir: "{{ getent_passwd[effective_ssh_key_user][4] }}/.ssh"
+        target_user_authorized_keys: "{{ getent_passwd[effective_ssh_key_user][4] }}/.ssh/authorized_keys"
+
+    - name: Resolve primary group name for '{{ effective_ssh_key_user }}'
+      ansible.builtin.command: "id -gn {{ effective_ssh_key_user }}"
+      register: target_user_primary_group_cmd
+      changed_when: false
+      check_mode: false
+
+    - name: Check target user home directory exists
+      ansible.builtin.stat:
+        path: "{{ target_user_home_dir }}"
+      register: target_user_home_stat
+      check_mode: false
+
+    - name: Assert target user '{{ effective_ssh_key_user }}' has interactive login shell and valid home directory
+      ansible.builtin.assert:
+        that:
+          - "target_user_shell is not search('(nologin|false)$')"
+          - "target_user_home_dir not in ['', '/', '/nonexistent', '/dev/null']"
+          - "target_user_home_stat.stat.exists | default(false)"
+          - "target_user_home_stat.stat.isdir | default(false)"
+        fail_msg: "GAGAL (Anti-System-Account): User '{{ effective_ssh_key_user }}' tidak memiliki shell interaktif atau home directory valid (home={{ target_user_home_dir }}, shell={{ target_user_shell }})."
+
+    # ==================================================================
+    # 2. KUMPULKAN & VALIDASI PUBLIC KEY (STRING / LIST / FILE .PUB)
+    # ==================================================================
+    - name: Normalize control-node SSH public key file paths
+      ansible.builtin.set_fact:
+        normalized_ssh_key_files: >-
+          {{
+            (
+              ([effective_ssh_public_key_file | trim] if (effective_ssh_public_key_file | trim | length > 0) else []) +
+              (
+                effective_ssh_public_key_files
+                if (effective_ssh_public_key_files is sequence and effective_ssh_public_key_files is not string)
+                else [effective_ssh_public_key_files | string]
+              )
+            )
+            | map('trim')
+            | reject('equalto', '')
+            | unique
+            | list
+          }}
+
+    - name: Control Node | Check requested SSH public key file(s) exist
+      ansible.builtin.stat:
+        path: "{{ item | expanduser }}"
+      delegate_to: localhost
+      become: false
+      loop: "{{ normalized_ssh_key_files }}"
+      register: control_pubkey_stats
+      check_mode: false
+      when: (normalized_ssh_key_files | length) > 0
+
+    - name: Control Node | Assert all requested SSH public key file(s) exist and are non-empty files
+      ansible.builtin.assert:
+        that:
+          - "item.stat.exists | default(false)"
+          - "item.stat.isreg | default(false)"
+          - "(item.stat.size | default(0) | int) > 0"
+        fail_msg: "GAGAL: File SSH public key '{{ item.item }}' tidak ditemukan atau kosong di control node."
+      loop: "{{ control_pubkey_stats.results | default([]) }}"
+      when: (normalized_ssh_key_files | length) > 0
+
+    - name: Control Node | Read SSH public key file(s)
+      ansible.builtin.slurp:
+        src: "{{ item | expanduser }}"
+      delegate_to: localhost
+      become: false
+      loop: "{{ normalized_ssh_key_files }}"
+      register: control_pubkey_slurps
+      check_mode: false
+      when: (normalized_ssh_key_files | length) > 0
+
+    - name: Collect and normalize SSH public key entries
+      ansible.builtin.set_fact:
+        raw_ssh_key_lines: >-
+          {{
+            (
+              effective_primary_ssh_pubkey.splitlines() +
+              effective_ssh_public_key.splitlines() +
+              (
+                effective_ssh_public_keys.splitlines()
+                if (effective_ssh_public_keys is string)
+                else ((effective_ssh_public_keys | map('string') | join('\n')).splitlines())
+              ) +
+              (
+                ((control_pubkey_slurps.results | default([]) | map(attribute='content') | map('b64decode') | join('\n')).splitlines())
+                if ((normalized_ssh_key_files | length) > 0)
+                else []
+              )
+            )
+            | map('trim')
+            | reject('equalto', '')
+            | reject('match', '^#')
+            | unique
+            | list
+          }}
+
+    - name: Assert at least one SSH public key is provided
+      ansible.builtin.assert:
+        that:
+          - "(raw_ssh_key_lines | length) > 0"
+        fail_msg: "GAGAL: Tidak ada SSH public key yang diberikan. Set via -e \"ssh_public_key='ssh-ed25519 AAAA...'\", -e \"ssh_public_key_file=~/.ssh/id_ed25519.pub\", atau primary_user_ssh_pubkey di group_vars/all.yml."
+
+    - name: Validate every SSH public key line (reject private keys and malformed entries)
+      ansible.builtin.assert:
+        that:
+          - "'PRIVATE KEY' not in item"
+          - "item is match(ssh_pubkey_regex)"
+        fail_msg: "GAGAL: Entri SSH key tidak valid atau terindikasi sebagai private key. Pastikan hanya memberikan SSH public key OpenSSH (.pub)."
+      loop: "{{ raw_ssh_key_lines }}"
+
+    # ==================================================================
+    # 3. DEPLOY AUTHORIZED_KEYS & ENFORCE STRICTMODES PERMISSIONS
+    # ==================================================================
+    - name: Ensure '{{ target_user_ssh_dir }}' directory exists with mode 0700
+      ansible.builtin.file:
+        path: "{{ target_user_ssh_dir }}"
+        state: directory
+        owner: "{{ effective_ssh_key_user }}"
+        group: "{{ target_user_primary_group_cmd.stdout | trim }}"
+        mode: "0700"
+
+    - name: Deploy SSH public key(s) for '{{ effective_ssh_key_user }}'
+      ansible.posix.authorized_key:
+        user: "{{ effective_ssh_key_user }}"
+        path: "{{ target_user_authorized_keys }}"
+        key: "{{ raw_ssh_key_lines | join('\n') }}"
+        state: present
+        exclusive: "{{ effective_ssh_key_exclusive | bool }}"
+        manage_dir: true
+
+    - name: Enforce strict 0600 permissions on '{{ target_user_authorized_keys }}' (sshd StrictModes)
+      ansible.builtin.file:
+        path: "{{ target_user_authorized_keys }}"
+        state: file
+        owner: "{{ effective_ssh_key_user }}"
+        group: "{{ target_user_primary_group_cmd.stdout | trim }}"
+        mode: "0600"
+      when: not ansible_check_mode
+
+    # ==================================================================
+    # 4. SELF-TEST & VERIFICATION REPORT
+    # ==================================================================
+    - name: Self-Test 1 | Stat '{{ target_user_ssh_dir }}' and '{{ target_user_authorized_keys }}'
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ target_user_ssh_dir }}"
+        - "{{ target_user_authorized_keys }}"
+      register: ssh_path_stats
+      when: not ansible_check_mode
+
+    - name: Self-Test 2 | Read deployed authorized_keys file
+      ansible.builtin.slurp:
+        src: "{{ target_user_authorized_keys }}"
+      register: deployed_auth_keys_slurp
+      when: not ansible_check_mode
+
+    - name: Self-Test 3 | Collect SSH key fingerprints if ssh-keygen is installed
+      ansible.builtin.shell: |
+        if command -v ssh-keygen >/dev/null 2>&1; then
+          ssh-keygen -lf "{{ target_user_authorized_keys }}"
+        else
+          echo "ssh-keygen tidak terpasang di target host (lewati fingerprint)"
+        fi
+      register: ssh_key_fingerprints_cmd
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Self-Test 4 | Assert StrictModes permissions, ownership, and key count
+      vars:
+        ssh_dir_stat: "{{ ssh_path_stats.results[0].stat }}"
+        auth_keys_stat: "{{ ssh_path_stats.results[1].stat }}"
+        deployed_key_lines: "{{ (deployed_auth_keys_slurp.content | b64decode).splitlines() | map('trim') | reject('equalto', '') | reject('match', '^#') | list }}"
+      ansible.builtin.assert:
+        that:
+          - "ssh_dir_stat.exists | default(false)"
+          - "ssh_dir_stat.isdir | default(false)"
+          - "ssh_dir_stat.mode == '0700'"
+          - "ssh_dir_stat.pw_name == effective_ssh_key_user"
+          - "auth_keys_stat.exists | default(false)"
+          - "auth_keys_stat.isreg | default(false)"
+          - "auth_keys_stat.mode == '0600'"
+          - "auth_keys_stat.pw_name == effective_ssh_key_user"
+          - "(not (effective_ssh_key_exclusive | bool)) or ((deployed_key_lines | length) == (raw_ssh_key_lines | length))"
+        fail_msg: "GAGAL: Izin/kepemilikan atau jumlah key di {{ target_user_authorized_keys }} tidak sesuai standar StrictModes."
+      when: not ansible_check_mode
+
+    - name: Self-Test 5 | Assert every requested SSH public key blob exists in '{{ target_user_authorized_keys }}'
+      vars:
+        expected_type_and_blob: "{{ item | regex_search(ssh_type_and_blob_regex) }}"
+        expected_blob: "{{ (expected_type_and_blob.split())[1] if (expected_type_and_blob is string and (expected_type_and_blob | length) > 0) else '' }}"
+        auth_keys_decoded: "{{ deployed_auth_keys_slurp.content | b64decode }}"
+      ansible.builtin.assert:
+        that:
+          - "(expected_blob | length) >= 16"
+          - "expected_blob in auth_keys_decoded"
+        fail_msg: "GAGAL: Public key yang diminta tidak ditemukan di {{ target_user_authorized_keys }}."
+      loop: "{{ raw_ssh_key_lines }}"
+      when: not ansible_check_mode
+
+    - name: Self-Test Summary | Display SSH Key Deployment report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[SSH KEY REPORT] Host            : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[SSH KEY REPORT] Target User     : {{ effective_ssh_key_user }} (group={{ target_user_primary_group_cmd.stdout | trim }})"
+          - "[SSH KEY REPORT] Authorized Keys : {{ target_user_authorized_keys }}"
+          - "[SSH KEY REPORT] Exclusive Mode  : {{ effective_ssh_key_exclusive | bool }}"
+          - "[SSH KEY REPORT] Keys Requested  : {{ raw_ssh_key_lines | length }}"
+          - "[SSH KEY REPORT] Fingerprints    : {{ ['check-mode (dry-run)'] if ansible_check_mode else (ssh_key_fingerprints_cmd.stdout_lines | default([])) }}"
+          - "=================================================================="

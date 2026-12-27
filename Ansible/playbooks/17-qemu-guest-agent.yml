@@ -1,5 +1,5 @@
 ---
-- name: Stage 16 | Install & Enable QEMU Guest Agent (KVM/QEMU VMs)
+- name: Stage 17 | Install & Enable QEMU Guest Agent (KVM/QEMU VMs)
   hosts: all
   become: true
   gather_facts: true

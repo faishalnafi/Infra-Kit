@@ -1,5 +1,5 @@
 ---
-- name: Stage 14 | Install & Configure Logrotate (All 6 OS Families)
+- name: Stage 15 | Install & Configure Logrotate (All 6 OS Families)
   hosts: all
   become: true
   gather_facts: true
