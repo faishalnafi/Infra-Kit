@@ -1,0 +1,348 @@
+---
+- name: Stage 42 | Deploy GitLab Server on Docker Swarm Stack (Opt-In)
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_gitlab_edition: "{{ gitlab_edition | default('ce', true) | string | trim | lower }}"
+    effective_gitlab_tag: "{{ gitlab_image_tag | default('latest', true) | string | trim }}"
+    effective_gitlab_image: "gitlab/gitlab-{{ effective_gitlab_edition }}:{{ effective_gitlab_tag }}"
+    effective_gitlab_external_url_raw: "{{ gitlab_external_url | default('', true) | string | trim }}"
+    effective_gitlab_http_port: "{{ gitlab_http_port | default(8929) | int }}"
+    effective_gitlab_ssh_port: "{{ gitlab_ssh_port | default(2224) | int }}"
+    effective_gitlab_bind: "{{ gitlab_swarm_bind_host | default('127.0.0.1', true) | string | trim }}"
+    effective_gitlab_shm_size: "{{ gitlab_shm_size | default('2g', true) | string | trim }}"
+    effective_gitlab_root_password: "{{ gitlab_initial_root_password | default('', true) | string }}"
+    effective_gitlab_skip_hw: "{{ gitlab_skip_hw_check | default(false) | bool }}"
+    effective_gitlab_skip_conflicts: "{{ gitlab_skip_conflict_check | default(false) | bool }}"
+    gitlab_stack_name: "gitlab"
+    gitlab_stack_dir: "/opt/infra-kit/gitlab-swarm"
+
+  tasks:
+    # ==================================================================
+    # 1. VALIDASI INPUT, DOCKER SWARM, HARDWARE & KONFLIK PORT
+    # ==================================================================
+    - name: Validate GitLab Swarm configuration parameters
+      ansible.builtin.assert:
+        that:
+          - "effective_gitlab_edition in ['ce', 'ee']"
+          - "effective_gitlab_http_port >= 1 and effective_gitlab_http_port <= 65535"
+          - "effective_gitlab_ssh_port >= 1 and effective_gitlab_ssh_port <= 65535"
+          - "effective_gitlab_ssh_port != 22"
+          - "(effective_gitlab_root_password | length == 0) or (effective_gitlab_root_password | length >= 8)"
+        fail_msg: "GAGAL: Parameter GitLab Swarm tidak valid (edition ce|ee, port 1-65535, ssh_port != 22, password min 8 karakter jika diisi)."
+
+    - name: Compute /dev/shm size in bytes for Swarm tmpfs mount
+      vars:
+        shm_clean: "{{ effective_gitlab_shm_size | lower | regex_replace('b$', '') }}"
+      ansible.builtin.set_fact:
+        gitlab_shm_bytes: >-
+          {{
+            ((shm_clean[:-1] | int) * 1073741824)
+            if (shm_clean is search('g$'))
+            else (
+              ((shm_clean[:-1] | int) * 1048576)
+              if (shm_clean is search('m$'))
+              else (shm_clean | int)
+            )
+          }}
+
+    - name: Assert computed /dev/shm size is at least 256 MB
+      ansible.builtin.assert:
+        that:
+          - "(gitlab_shm_bytes | int) >= 268435456"
+        fail_msg: "GAGAL: gitlab_shm_size '{{ effective_gitlab_shm_size }}' terlalu kecil (minimal 256m / disarankan 2g)."
+
+    - name: Check if Docker CLI is installed
+      ansible.builtin.shell: "command -v docker >/dev/null 2>&1"
+      register: docker_bin_check
+      changed_when: false
+      failed_when: false
+
+    - name: Assert Docker Engine is installed before deploying GitLab Swarm
+      ansible.builtin.assert:
+        that:
+          - "docker_bin_check.rc == 0"
+        fail_msg: "GAGAL: Docker Engine belum terpasang! Jalankan playbooks/27-docker.yml terlebih dahulu."
+
+    - name: Inspect Docker Swarm status, manager role, and node hostname
+      ansible.builtin.shell: |
+        echo "STATE:$(docker info --format '{{ '{{' }}.Swarm.LocalNodeState{{ '}}' }}')"
+        echo "CONTROL:$(docker info --format '{{ '{{' }}.Swarm.ControlAvailable{{ '}}' }}')"
+        echo "NODENAME:$(docker info --format '{{ '{{' }}.Name{{ '}}' }}')"
+      register: gitlab_swarm_info
+      changed_when: false
+
+    - name: Set Swarm state and resolved GitLab URLs
+      vars:
+        fallback_ip: "{{ '127.0.0.1' if effective_gitlab_bind == '127.0.0.1' else (ansible_default_ipv4.address | default(inventory_hostname)) }}"
+        fallback_url: "http://{{ fallback_ip }}{{ '' if effective_gitlab_http_port == 80 else (':' ~ (effective_gitlab_http_port | string)) }}"
+      ansible.builtin.set_fact:
+        gitlab_swarm_active: "{{ 'STATE:active' in gitlab_swarm_info.stdout }}"
+        gitlab_swarm_manager: "{{ 'CONTROL:true' in gitlab_swarm_info.stdout }}"
+        gitlab_swarm_node_name: "{{ (gitlab_swarm_info.stdout_lines | select('match', '^NODENAME:') | list | default(['NODENAME:' ~ ansible_hostname], true) | first).split(':', 1)[1] | trim }}"
+        gitlab_check_host: "{{ '127.0.0.1' if effective_gitlab_bind in ['0.0.0.0', '::', ''] else effective_gitlab_bind }}"
+        effective_gitlab_url: "{{ effective_gitlab_external_url_raw if (effective_gitlab_external_url_raw | length > 0) else fallback_url }}"
+
+    - name: Compute container hostname from effective_gitlab_url
+      ansible.builtin.set_fact:
+        gitlab_container_hostname: "{{ effective_gitlab_url | urlsplit('hostname') | default(inventory_hostname, true) }}"
+
+    - name: Assert Docker Swarm is active before deploying GitLab stack
+      ansible.builtin.assert:
+        that:
+          - "gitlab_swarm_active | bool"
+        fail_msg: "GAGAL: Docker Swarm belum aktif di {{ inventory_hostname }}! Jalankan playbooks/28-docker-swarm.yml terlebih dahulu."
+
+    - name: Check available memory + swap and disk space on /opt
+      ansible.builtin.shell: |
+        df -Pm /opt 2>/dev/null || df -Pm / | awk 'NR==2 {print $4}'
+      register: gitlab_opt_df
+      changed_when: false
+      when: gitlab_swarm_manager | bool
+
+    - name: Assert minimum hardware requirements for GitLab (RAM+Swap >= 3500 MB, Disk >= 8192 MB)
+      vars:
+        total_vmem_mb: "{{ (ansible_memtotal_mb | default(0) | int) + (ansible_swaptotal_mb | default(0) | int) }}"
+        free_disk_mb: "{{ (gitlab_opt_df.stdout_lines[-1].split()[3] | int) if (gitlab_opt_df.stdout_lines[-1].split() | length >= 4) else (gitlab_opt_df.stdout_lines[-1] | int) }}"
+      ansible.builtin.assert:
+        that:
+          - "(total_vmem_mb | int) >= 3500"
+          - "(free_disk_mb | int) >= 8192"
+        fail_msg: "GAGAL: Resource host tidak mencukupi untuk GitLab (RAM+Swap={{ total_vmem_mb }} MB < 3500 MB atau disk kosong={{ free_disk_mb }} MB < 8192 MB). Jalankan playbooks/12-swapfile.yml atau override dengan -e gitlab_skip_hw_check=true."
+      when:
+        - gitlab_swarm_manager | bool
+        - not (effective_gitlab_skip_hw | bool)
+
+    - name: Swarm Manager | Check whether GitLab Swarm stack is already deployed
+      ansible.builtin.shell: docker stack ls --format '{{ '{{' }}.Name{{ '}}' }}' | grep -qx {{ gitlab_stack_name }}
+      when: gitlab_swarm_manager | bool
+      register: gitlab_stack_exists
+      failed_when: false
+      changed_when: false
+
+    - name: Swarm Manager | Check for host port conflicts and native Omnibus GitLab installation
+      ansible.builtin.shell: |
+        conflicts=""
+        command -v gitlab-ctl >/dev/null 2>&1 && conflicts="$conflicts gitlab-omnibus"
+        if ss -lntp 2>/dev/null | grep -qE ':({{ effective_gitlab_http_port }}|{{ effective_gitlab_ssh_port }})\b'; then
+          conflicts="$conflicts ports-in-use"
+        fi
+        echo "$conflicts" | xargs
+      when:
+        - gitlab_swarm_manager | bool
+        - (gitlab_stack_exists.rc | default(1)) != 0
+        - not (effective_gitlab_skip_conflicts | bool)
+      register: gitlab_swarm_conflicts
+      changed_when: false
+
+    - name: Assert no port or Omnibus conflict exists before deploying GitLab Swarm stack
+      ansible.builtin.assert:
+        that:
+          - "(gitlab_swarm_conflicts.stdout | default('') | trim) == ''"
+        fail_msg: "GAGAL: Konflik terdeteksi pada host ({{ gitlab_swarm_conflicts.stdout }}). Ubah gitlab_http_port/gitlab_ssh_port atau override dengan -e gitlab_skip_conflict_check=true."
+      when:
+        - gitlab_swarm_manager | bool
+        - (gitlab_stack_exists.rc | default(1)) != 0
+        - not (effective_gitlab_skip_conflicts | bool)
+
+    # ==================================================================
+    # 2. SIAPKAN VOLUME PERSISTEN, ENV RAHASIA, & DEPLOY STACK
+    # ==================================================================
+    - name: Swarm Manager | Ensure persistent GitLab Swarm directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+      loop:
+        - "{{ gitlab_stack_dir }}"
+        - "{{ gitlab_stack_dir }}/config"
+        - "{{ gitlab_stack_dir }}/logs"
+        - "{{ gitlab_stack_dir }}/data"
+      when: gitlab_swarm_manager | bool
+
+    - name: Swarm Manager | Render restricted environment file (root password if provided)
+      ansible.builtin.copy:
+        dest: "{{ gitlab_stack_dir }}/gitlab.env"
+        owner: root
+        group: root
+        mode: "0600"
+        content: >-
+          {{
+            'GITLAB_ROOT_PASSWORD=' ~ effective_gitlab_root_password ~ '\n'
+            if (effective_gitlab_root_password | length > 0)
+            else '# Auto-generated initial root password stored in ' ~ gitlab_stack_dir ~ '/config/initial_root_password\n'
+          }}
+      when: gitlab_swarm_manager | bool
+      no_log: true
+      register: gitlab_env_file
+
+    - name: Swarm Manager | Render GitLab Docker Swarm stack file (with /dev/shm tmpfs & host pinning)
+      ansible.builtin.copy:
+        dest: "{{ gitlab_stack_dir }}/docker-stack.yml"
+        owner: root
+        group: root
+        mode: "0640"
+        content: |
+          # Managed by Ansible (Infra-Kit Stage 42)
+          services:
+            gitlab:
+              image: {{ effective_gitlab_image }}
+              hostname: {{ gitlab_container_hostname }}
+              env_file:
+                - {{ gitlab_stack_dir }}/gitlab.env
+              environment:
+                GITLAB_OMNIBUS_CONFIG: |
+                  external_url '{{ effective_gitlab_url }}'
+                  nginx['listen_port'] = 80
+                  nginx['listen_https'] = false
+                  gitlab_rails['gitlab_shell_ssh_port'] = {{ effective_gitlab_ssh_port }}
+                  gitlab_rails['monitoring_whitelist'] = ['127.0.0.0/8', '172.16.0.0/12', '10.0.0.0/8']
+              ports:
+                - target: 80
+                  published: {{ effective_gitlab_http_port }}
+                  protocol: tcp
+                  mode: ingress
+                - target: 22
+                  published: {{ effective_gitlab_ssh_port }}
+                  protocol: tcp
+                  mode: ingress
+              volumes:
+                - type: bind
+                  source: {{ gitlab_stack_dir }}/config
+                  target: /etc/gitlab
+                - type: bind
+                  source: {{ gitlab_stack_dir }}/logs
+                  target: /var/log/gitlab
+                - type: bind
+                  source: {{ gitlab_stack_dir }}/data
+                  target: /var/opt/gitlab
+                - type: tmpfs
+                  target: /dev/shm
+                  tmpfs:
+                    size: {{ gitlab_shm_bytes | int }}
+              stop_grace_period: 2m
+              deploy:
+                mode: replicated
+                replicas: 1
+                restart_policy:
+                  condition: any
+                  delay: 10s
+                placement:
+                  constraints:
+                    - node.role == manager
+                    - node.hostname == {{ gitlab_swarm_node_name }}
+      when: gitlab_swarm_manager | bool
+      register: gitlab_stack_file
+
+    - name: Swarm Manager | Deploy GitLab stack to Docker Swarm
+      ansible.builtin.command: "docker stack deploy -c {{ gitlab_stack_dir }}/docker-stack.yml {{ gitlab_stack_name }}"
+      when:
+        - gitlab_swarm_manager | bool
+        - (gitlab_stack_file.changed | default(false)) or (gitlab_env_file.changed | default(false)) or ((gitlab_stack_exists.rc | default(1)) != 0)
+      register: gitlab_stack_deploy
+      changed_when: >-
+        ('Creating' in gitlab_stack_deploy.stdout) or
+        ('Updating' in gitlab_stack_deploy.stdout)
+
+    # ==================================================================
+    # 3. LOOPBACK GUARD KHUSUS INGRESS DOCKER SWARM (DOCKER-USER)
+    # ==================================================================
+    - name: Swarm Loopback Guard | Restrict non-loopback ingress to GitLab HTTP port {{ effective_gitlab_http_port }}
+      ansible.builtin.shell: |
+        if command -v iptables >/dev/null 2>&1 && iptables -L DOCKER-USER -n >/dev/null 2>&1; then
+          iptables -C DOCKER-USER ! -i lo -p tcp --dport {{ effective_gitlab_http_port }} -j DROP 2>/dev/null || \
+            iptables -I DOCKER-USER 1 ! -i lo -p tcp --dport {{ effective_gitlab_http_port }} -j DROP
+        fi
+      when:
+        - effective_gitlab_bind == "127.0.0.1"
+        - not (firewall_open_gitlab | default(false) | bool)
+      changed_when: false
+
+    - name: Swarm Loopback Guard | Remove DOCKER-USER HTTP drop rule when GitLab HTTP is opened publicly
+      ansible.builtin.shell: |
+        if command -v iptables >/dev/null 2>&1 && iptables -L DOCKER-USER -n >/dev/null 2>&1; then
+          iptables -D DOCKER-USER ! -i lo -p tcp --dport {{ effective_gitlab_http_port }} -j DROP 2>/dev/null || true
+        fi
+      when: (effective_gitlab_bind != "127.0.0.1") or (firewall_open_gitlab | default(false) | bool)
+      changed_when: false
+
+    - name: Swarm Loopback Guard | Restrict non-loopback ingress to GitLab SSH port {{ effective_gitlab_ssh_port }}
+      ansible.builtin.shell: |
+        if command -v iptables >/dev/null 2>&1 && iptables -L DOCKER-USER -n >/dev/null 2>&1; then
+          iptables -C DOCKER-USER ! -i lo -p tcp --dport {{ effective_gitlab_ssh_port }} -j DROP 2>/dev/null || \
+            iptables -I DOCKER-USER 1 ! -i lo -p tcp --dport {{ effective_gitlab_ssh_port }} -j DROP
+        fi
+      when:
+        - effective_gitlab_bind == "127.0.0.1"
+        - not (firewall_open_gitlab_ssh | default(false) | bool)
+      changed_when: false
+
+    - name: Swarm Loopback Guard | Remove DOCKER-USER SSH drop rule when GitLab SSH is opened publicly
+      ansible.builtin.shell: |
+        if command -v iptables >/dev/null 2>&1 && iptables -L DOCKER-USER -n >/dev/null 2>&1; then
+          iptables -D DOCKER-USER ! -i lo -p tcp --dport {{ effective_gitlab_ssh_port }} -j DROP 2>/dev/null || true
+        fi
+      when: (effective_gitlab_bind != "127.0.0.1") or (firewall_open_gitlab_ssh | default(false) | bool)
+      changed_when: false
+
+    # ==================================================================
+    # 4. SELF-TEST & VERIFICATION REPORT
+    # ==================================================================
+    - name: Self-Test 1 | Wait for GitLab Swarm HTTP liveness endpoint (/-/health)
+      ansible.builtin.uri:
+        url: "http://{{ gitlab_check_host }}:{{ effective_gitlab_http_port }}/-/health"
+        return_content: true
+        status_code: 200
+      when:
+        - not ansible_check_mode
+        - gitlab_swarm_manager | bool
+      register: gitlab_swarm_health
+      retries: 40
+      delay: 10
+      until: gitlab_swarm_health.status == 200
+
+    - name: Self-Test 2 | Verify GitLab Swarm service replicas
+      ansible.builtin.command: "docker service ls --filter name={{ gitlab_stack_name }}_gitlab --format '{{ '{{' }}.Replicas{{ '}}' }}'"
+      when:
+        - not ansible_check_mode
+        - gitlab_swarm_manager | bool
+      register: gitlab_service_replicas
+      changed_when: false
+
+    - name: Self-Test 3 | Stat initial_root_password file if generated
+      ansible.builtin.stat:
+        path: "{{ gitlab_stack_dir }}/config/initial_root_password"
+      when:
+        - not ansible_check_mode
+        - gitlab_swarm_manager | bool
+      register: gitlab_init_pw_stat
+
+    - name: Self-Test 4 | Assert GitLab Swarm stack and health endpoint are active
+      ansible.builtin.assert:
+        that:
+          - "gitlab_swarm_health.status == 200"
+          - "'1/1' in (gitlab_service_replicas.stdout | default(''))"
+        fail_msg: "GAGAL: GitLab Swarm service belum healthy (replicas={{ gitlab_service_replicas.stdout | default('unknown') }})."
+        success_msg: "SUKSES: GitLab Swarm ({{ effective_gitlab_image }}) aktif dan sehat."
+      when:
+        - not ansible_check_mode
+        - gitlab_swarm_manager | bool
+
+    - name: Self-Test Summary | Display GitLab Docker Swarm report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[GITLAB SWARM REPORT] Host         : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[GITLAB SWARM REPORT] Swarm Role   : {{ 'MANAGER (' ~ gitlab_swarm_node_name ~ ')' if (gitlab_swarm_manager | bool) else 'WORKER' }}"
+          - "[GITLAB SWARM REPORT] Image        : {{ effective_gitlab_image }}"
+          - "[GITLAB SWARM REPORT] Stack Dir    : {{ gitlab_stack_dir }} (shm={{ gitlab_shm_bytes }} bytes)"
+          - "[GITLAB SWARM REPORT] External URL : {{ effective_gitlab_url }}"
+          - "[GITLAB SWARM REPORT] Bind / Ports : {{ effective_gitlab_bind }}:{{ effective_gitlab_http_port }}/tcp (HTTP), {{ effective_gitlab_ssh_port }}/tcp (Git SSH)"
+          - "[GITLAB SWARM REPORT] Health       : {{ gitlab_swarm_health.content | default('worker/check-mode') | trim }}"
+          - "[GITLAB SWARM REPORT] Root Pass    : {{ 'Diset via gitlab_initial_root_password' if (effective_gitlab_root_password | length > 0) else ('Tersimpan di ' ~ gitlab_stack_dir ~ '/config/initial_root_password' if ((gitlab_init_pw_stat.stat.exists | default(false)) if gitlab_init_pw_stat is defined else false) else 'Lihat volume config/initial_root_password (berlaku 24 jam)') }}"
+          - "[GITLAB SWARM REPORT] Firewall     : Dikelola terpusat di playbooks/23-firewall.yml (firewall_open_gitlab, firewall_open_gitlab_ssh)"
+          - "=================================================================="
