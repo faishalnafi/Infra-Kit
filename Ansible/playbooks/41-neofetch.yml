@@ -1,0 +1,448 @@
+---
+- name: Stage 41 | Install Neofetch (or Fallback Alternative Across All 6 OS Families, Opt-In)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_neofetch_method: "{{ neofetch_install_method | default('auto', true) | string | trim }}"
+    effective_neofetch_order: "{{ neofetch_preferred_order | default(['neofetch', 'fastfetch', 'screenfetch'], true) }}"
+    effective_neofetch_shim: "{{ neofetch_create_cli_shim | default(true) | bool }}"
+    effective_fastfetch_version: "{{ neofetch_fastfetch_fallback_version | default('2.73.1', true) | string | trim }}"
+    gentoo_sysinfo_pkg_map:
+      neofetch: "app-misc/neofetch"
+      fastfetch: "app-misc/fastfetch"
+      screenfetch: "app-misc/screenfetch"
+    fastfetch_glibc_arch_map:
+      x86_64: "amd64"
+      aarch64: "aarch64"
+      armv7l: "armv7l"
+
+  tasks:
+    # ==================================================================
+    # 1. PREFLIGHT: VALIDASI VARIABEL & REPOSITORY (EPEL / LIBC)
+    # ==================================================================
+    - name: Validate neofetch installation parameters
+      ansible.builtin.assert:
+        that:
+          - "effective_neofetch_method in ['auto', 'binary']"
+          - "effective_neofetch_order is sequence"
+          - "(effective_neofetch_order | length) > 0"
+          - "(effective_fastfetch_version | length) > 0"
+        fail_msg: "GAGAL: Parameter instalasi neofetch pada group_vars/all.yml atau -e tidak valid."
+
+    - name: RedHat Family | Verify EPEL repository is enabled (except Fedora)
+      ansible.builtin.shell: |
+        if command -v dnf >/dev/null 2>&1; then
+          dnf repolist --enabled | grep -qi epel
+        else
+          yum repolist enabled | grep -qi epel
+        fi
+      when:
+        - effective_neofetch_method == "auto"
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+      register: epel_preflight
+      failed_when: false
+      changed_when: false
+      check_mode: false
+
+    - name: RedHat Family | Assert EPEL repository is active before querying neofetch/fastfetch packages
+      ansible.builtin.assert:
+        that:
+          - "epel_preflight.rc == 0"
+        fail_msg: "GAGAL: Repositori EPEL belum aktif pada {{ inventory_hostname }}. Jalankan playbooks/02-epel-repo.yml terlebih dahulu (atau gunakan -e 'neofetch_install_method=binary')."
+      when:
+        - effective_neofetch_method == "auto"
+        - ansible_os_family == "RedHat"
+        - ansible_distribution != "Fedora"
+
+    - name: Detect C library type (musl vs glibc) for binary fallback compatibility
+      ansible.builtin.shell: |
+        if [ "{{ ansible_os_family }}" = "Alpine" ] || ldd --version 2>&1 | grep -qi musl; then
+          echo "musl"
+        else
+          echo "glibc"
+        fi
+      register: target_libc_detect
+      changed_when: false
+      check_mode: false
+
+    # ==================================================================
+    # 2. DETEKSI KETERSEDIAAN PAKET DI REPOSITORY OS (AUTO MODE)
+    # ==================================================================
+    - name: Debian Family | Update apt cache before probing package availability
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+      when:
+        - effective_neofetch_method == "auto"
+        - ansible_os_family == "Debian"
+
+    - name: Probe preferred package availability in active OS repositories
+      ansible.builtin.shell: |
+        family="{{ ansible_os_family }}"
+        case "$family" in
+          Suse)
+            zypper --non-interactive refresh >/dev/null 2>&1 || true
+            ;;
+          Archlinux)
+            pacman -Sy --noconfirm >/dev/null 2>&1 || true
+            ;;
+          Alpine)
+            apk update >/dev/null 2>&1 || true
+            ;;
+        esac
+
+        for pkg in {{ effective_neofetch_order | join(' ') }}; do
+          case "$family" in
+            Debian)
+              cand=$(apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/{print $2; exit}')
+              if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then
+                echo "$pkg"
+                exit 0
+              fi
+              ;;
+            RedHat)
+              if command -v dnf >/dev/null 2>&1; then
+                if dnf -q info "$pkg" >/dev/null 2>&1; then
+                  echo "$pkg"
+                  exit 0
+                fi
+              else
+                if yum -q info "$pkg" >/dev/null 2>&1; then
+                  echo "$pkg"
+                  exit 0
+                fi
+              fi
+              ;;
+            Suse)
+              if zypper --non-interactive se -x -t package "$pkg" >/dev/null 2>&1 && \
+                 zypper --non-interactive se -x -t package "$pkg" 2>/dev/null | grep -qw "$pkg"; then
+                echo "$pkg"
+                exit 0
+              fi
+              ;;
+            Archlinux)
+              if pacman -Si "$pkg" >/dev/null 2>&1 || pacman -Qi "$pkg" >/dev/null 2>&1; then
+                echo "$pkg"
+                exit 0
+              fi
+              ;;
+            Alpine)
+              if apk search --exact "$pkg" 2>/dev/null | grep -qE "^${pkg}-[0-9]"; then
+                echo "$pkg"
+                exit 0
+              fi
+              ;;
+            Gentoo)
+              case "$pkg" in
+                neofetch) atom="app-misc/neofetch" ;;
+                fastfetch) atom="app-misc/fastfetch" ;;
+                screenfetch) atom="app-misc/screenfetch" ;;
+                *) atom="" ;;
+              esac
+              if [ -n "$atom" ] && emerge -pq "$atom" >/dev/null 2>&1; then
+                echo "$pkg"
+                exit 0
+              fi
+              ;;
+          esac
+        done
+      when: effective_neofetch_method == "auto"
+      register: repo_probe_result
+      changed_when: false
+      check_mode: false
+
+    - name: Determine selected sysinfo CLI package and installation mode
+      ansible.builtin.set_fact:
+        selected_repo_pkg: "{{ (repo_probe_result.stdout | default('', true) | trim) if (effective_neofetch_method == 'auto') else '' }}"
+        use_fastfetch_binary_fallback: "{{ (effective_neofetch_method == 'binary') or ((repo_probe_result.stdout | default('', true) | trim) == '') }}"
+        selected_sysinfo_tool: "{{ (repo_probe_result.stdout | default('', true) | trim) if ((effective_neofetch_method == 'auto') and ((repo_probe_result.stdout | default('', true) | trim) != '')) else 'fastfetch' }}"
+
+    # ==================================================================
+    # 3A. INSTALASI VIA REPOSITORY OS RESMI (DEBIAN/REDHAT/SUSE/ARCH/ALPINE/GENTOO)
+    # ==================================================================
+    - name: Debian & RedHat Families | Install '{{ selected_repo_pkg }}' via native package manager
+      ansible.builtin.package:
+        name: "{{ selected_repo_pkg }}"
+        state: present
+      when:
+        - not (use_fastfetch_binary_fallback | bool)
+        - ansible_os_family in ["Debian", "RedHat"]
+
+    - name: SUSE Family | Install '{{ selected_repo_pkg }}' via zypper
+      ansible.builtin.command: "zypper --non-interactive install -y {{ selected_repo_pkg }}"
+      when:
+        - not (use_fastfetch_binary_fallback | bool)
+        - ansible_os_family == "Suse"
+      register: suse_sysinfo_install
+      changed_when: "'Nothing to do.' not in suse_sysinfo_install.stdout"
+
+    - name: Archlinux Family | Install '{{ selected_repo_pkg }}' via pacman
+      ansible.builtin.command: "pacman -S --noconfirm --needed {{ selected_repo_pkg }}"
+      when:
+        - not (use_fastfetch_binary_fallback | bool)
+        - ansible_os_family == "Archlinux"
+      register: arch_sysinfo_install
+      changed_when: "'there is nothing to do' not in arch_sysinfo_install.stdout"
+
+    - name: Alpine Family | Install '{{ selected_repo_pkg }}' via apk
+      ansible.builtin.command: "apk add --no-cache {{ selected_repo_pkg }}"
+      when:
+        - not (use_fastfetch_binary_fallback | bool)
+        - ansible_os_family == "Alpine"
+      register: alpine_sysinfo_install
+      changed_when: "'Installing' in alpine_sysinfo_install.stdout"
+
+    - name: Gentoo Family | Install '{{ selected_repo_pkg }}' via emerge
+      ansible.builtin.command: "emerge --noreplace {{ gentoo_sysinfo_pkg_map[selected_repo_pkg] }}"
+      when:
+        - not (use_fastfetch_binary_fallback | bool)
+        - ansible_os_family == "Gentoo"
+      register: gentoo_sysinfo_install
+      changed_when: "'>>> Installing' in gentoo_sysinfo_install.stdout"
+
+    # ==================================================================
+    # 3B. FALLBACK BINARY RESMI FASTFETCH (SAAT REPO TIDAK TERSEDIA / BINARY MODE)
+    # ==================================================================
+    - name: Binary Fallback | Compute official Fastfetch release asset name
+      ansible.builtin.set_fact:
+        fastfetch_target_libc: "{{ target_libc_detect.stdout | trim }}"
+        fastfetch_asset_name: >-
+          {{
+            'fastfetch-musl-amd64.tar.gz'
+            if ((target_libc_detect.stdout | trim) == 'musl' and ansible_architecture == 'x86_64')
+            else (
+              'fastfetch-linux-' ~ fastfetch_glibc_arch_map[ansible_architecture] ~ '.tar.gz'
+              if ((target_libc_detect.stdout | trim) == 'glibc' and ansible_architecture in fastfetch_glibc_arch_map)
+              else ''
+            )
+          }}
+      when: use_fastfetch_binary_fallback | bool
+
+    - name: Binary Fallback | Assert Fastfetch upstream release asset exists for libc and architecture
+      ansible.builtin.assert:
+        that:
+          - "(fastfetch_asset_name | length) > 0"
+        fail_msg: "GAGAL: Paket neofetch/fastfetch/screenfetch tidak tersedia di repo OS dan belum ada aset binary resmi Fastfetch untuk {{ ansible_architecture }} ({{ fastfetch_target_libc }}). Pada Alpine aktifkan repositori 'community' terlebih dahulu."
+      when: use_fastfetch_binary_fallback | bool
+
+    - name: Binary Fallback | Check currently installed /usr/local/bin/fastfetch version
+      ansible.builtin.shell: /usr/local/bin/fastfetch --version 2>&1
+      when: use_fastfetch_binary_fallback | bool
+      register: ff_current_ver
+      failed_when: false
+      changed_when: false
+
+    - name: Binary Fallback | Determine whether Fastfetch binary needs download or update
+      ansible.builtin.set_fact:
+        ff_needs_install: "{{ (ff_current_ver.rc != 0) or (effective_fastfetch_version not in (ff_current_ver.stdout | default(''))) }}"
+      when: use_fastfetch_binary_fallback | bool
+
+    - name: Binary Fallback | Ensure tar and ca-certificates exist (Debian/RedHat)
+      ansible.builtin.package:
+        name:
+          - tar
+          - ca-certificates
+        state: present
+      when:
+        - use_fastfetch_binary_fallback | bool
+        - ff_needs_install | bool
+        - ansible_os_family in ["Debian", "RedHat"]
+
+    - name: Binary Fallback | Ensure tar and ca-certificates exist (SUSE)
+      ansible.builtin.command: zypper --non-interactive install -y tar ca-certificates
+      when:
+        - use_fastfetch_binary_fallback | bool
+        - ff_needs_install | bool
+        - ansible_os_family == "Suse"
+      register: suse_ff_prereq
+      changed_when: "'Nothing to do.' not in suse_ff_prereq.stdout"
+
+    - name: Binary Fallback | Ensure tar and ca-certificates exist (Archlinux)
+      ansible.builtin.command: pacman -S --noconfirm --needed tar ca-certificates
+      when:
+        - use_fastfetch_binary_fallback | bool
+        - ff_needs_install | bool
+        - ansible_os_family == "Archlinux"
+      register: arch_ff_prereq
+      changed_when: "'there is nothing to do' not in arch_ff_prereq.stdout"
+
+    - name: Binary Fallback | Ensure tar and ca-certificates exist (Alpine)
+      ansible.builtin.command: apk add --no-cache tar ca-certificates
+      when:
+        - use_fastfetch_binary_fallback | bool
+        - ff_needs_install | bool
+        - ansible_os_family == "Alpine"
+      register: alpine_ff_prereq
+      changed_when: "'Installing' in alpine_ff_prereq.stdout"
+
+    - name: Binary Fallback | Ensure tar and ca-certificates exist (Gentoo)
+      ansible.builtin.command: emerge --noreplace app-arch/tar app-misc/ca-certificates
+      when:
+        - use_fastfetch_binary_fallback | bool
+        - ff_needs_install | bool
+        - ansible_os_family == "Gentoo"
+      register: gentoo_ff_prereq
+      changed_when: "'>>> Installing' in gentoo_ff_prereq.stdout"
+
+    - name: Binary Fallback | Download official Fastfetch {{ effective_fastfetch_version }} tarball with SHA256 verification
+      ansible.builtin.get_url:
+        url: "https://github.com/fastfetch-cli/fastfetch/releases/download/{{ effective_fastfetch_version }}/{{ fastfetch_asset_name }}"
+        dest: "/tmp/{{ fastfetch_asset_name }}"
+        checksum: "sha256:https://github.com/fastfetch-cli/fastfetch/releases/download/{{ effective_fastfetch_version }}/SHA256SUMS.txt"
+        mode: "0644"
+      when:
+        - use_fastfetch_binary_fallback | bool
+        - ff_needs_install | bool
+
+    - name: Binary Fallback | Ensure clean temporary extraction directory
+      ansible.builtin.file:
+        path: /tmp/fastfetch-extract
+        state: directory
+        mode: "0755"
+      when:
+        - use_fastfetch_binary_fallback | bool
+        - ff_needs_install | bool
+
+    - name: Binary Fallback | Unpack verified Fastfetch tarball
+      ansible.builtin.unarchive:
+        src: "/tmp/{{ fastfetch_asset_name }}"
+        dest: /tmp/fastfetch-extract
+        remote_src: true
+      when:
+        - use_fastfetch_binary_fallback | bool
+        - ff_needs_install | bool
+
+    - name: Binary Fallback | Locate extracted fastfetch executable
+      ansible.builtin.find:
+        paths: /tmp/fastfetch-extract
+        patterns: fastfetch
+        recurse: true
+        file_type: file
+      register: ff_extracted_find
+      when:
+        - use_fastfetch_binary_fallback | bool
+        - ff_needs_install | bool
+
+    - name: Binary Fallback | Assert fastfetch executable was extracted from archive
+      ansible.builtin.assert:
+        that:
+          - "(ff_extracted_find.files | default([]) | length) > 0"
+        fail_msg: "GAGAL: Binary fastfetch tidak ditemukan di dalam arsip {{ fastfetch_asset_name }}."
+      when:
+        - use_fastfetch_binary_fallback | bool
+        - ff_needs_install | bool
+        - not ansible_check_mode
+
+    - name: Binary Fallback | Install fastfetch binary to /usr/local/bin/fastfetch
+      ansible.builtin.copy:
+        src: "{{ ff_extracted_find.files[0].path }}"
+        dest: /usr/local/bin/fastfetch
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+      when:
+        - use_fastfetch_binary_fallback | bool
+        - ff_needs_install | bool
+        - not ansible_check_mode
+
+    - name: Binary Fallback | Clean up temporary Fastfetch download and extraction directory
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/{{ fastfetch_asset_name }}"
+        - /tmp/fastfetch-extract
+      when:
+        - use_fastfetch_binary_fallback | bool
+        - ff_needs_install | bool
+
+    # ==================================================================
+    # 4. SHIM KOMPATIBILITAS PERINTAH 'neofetch' JIKA MEMAKAI ALTERNATIF
+    # ==================================================================
+    - name: Check whether system package binary /usr/bin/neofetch or /bin/neofetch exists
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /usr/bin/neofetch
+        - /bin/neofetch
+      register: native_neofetch_stats
+
+    - name: Create compatibility wrapper /usr/local/bin/neofetch when alternative tool is used
+      ansible.builtin.copy:
+        dest: /usr/local/bin/neofetch
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # Managed by Ansible (Infra-Kit Stage 41 | Compatibility shim for {{ selected_sysinfo_tool }})
+          export PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+          {% if selected_sysinfo_tool == 'screenfetch' %}
+          case "${1:-}" in
+            --version) exec screenfetch -V ;;
+            *) exec screenfetch "$@" ;;
+          esac
+          {% else %}
+          exec fastfetch "$@"
+          {% endif %}
+      when:
+        - selected_sysinfo_tool != "neofetch"
+        - effective_neofetch_shim | bool
+        - not (native_neofetch_stats.results[0].stat.exists | default(false))
+        - not (native_neofetch_stats.results[1].stat.exists | default(false))
+
+    # ==================================================================
+    # 5. SELF-TEST & VERIFICATION REPORT
+    # ==================================================================
+    - name: Self-Test 1 | Verify installed tool binary path and version output
+      ansible.builtin.shell: |
+        export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
+        TOOL="{{ selected_sysinfo_tool }}"
+        BIN_PATH=$(command -v "$TOOL")
+        echo "BIN=${BIN_PATH}"
+        case "$TOOL" in
+          screenfetch)
+            "$BIN_PATH" -V
+            ;;
+          *)
+            "$BIN_PATH" --version
+            ;;
+        esac
+      register: test_sysinfo_ver
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Self-Test 2 | Verify 'neofetch' CLI command resolves when native or shim is active
+      ansible.builtin.shell: |
+        export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
+        command -v neofetch >/dev/null 2>&1 && neofetch --version
+      register: test_neofetch_cmd
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - (selected_sysinfo_tool == 'neofetch') or (effective_neofetch_shim | bool)
+
+    - name: Self-Test 3 | Assert installed tool and CLI entrypoint operate cleanly
+      ansible.builtin.assert:
+        that:
+          - "test_sysinfo_ver.rc == 0"
+          - "'BIN=/' in test_sysinfo_ver.stdout"
+          - "((selected_sysinfo_tool != 'neofetch') and (not (effective_neofetch_shim | bool))) or (test_neofetch_cmd.rc == 0)"
+        fail_msg: "GAGAL: Verifikasi {{ selected_sysinfo_tool }} tidak berhasil."
+        success_msg: "SUKSES: {{ selected_sysinfo_tool }} aktif dan terverifikasi pada {{ inventory_hostname }}."
+      when: not ansible_check_mode
+
+    - name: Self-Test Summary | Display Neofetch / Alternative System Info CLI report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[NEOFETCH REPORT] Host           : {{ inventory_hostname }} ({{ ansible_distribution }} / {{ ansible_os_family }})"
+          - "[NEOFETCH REPORT] Selected Tool  : {{ selected_sysinfo_tool }} ({{ 'fallback alternative' if selected_sysinfo_tool != 'neofetch' else 'native neofetch' }})"
+          - "[NEOFETCH REPORT] Install Source : {{ 'Official GitHub Binary v' ~ effective_fastfetch_version ~ ' (SHA256)' if (use_fastfetch_binary_fallback | bool) else 'OS Package Repository (' ~ ansible_pkg_mgr ~ ')' }}"
+          - "[NEOFETCH REPORT] CLI Shim       : {{ 'TERPASANG (/usr/local/bin/neofetch -> ' ~ selected_sysinfo_tool ~ ')' if (selected_sysinfo_tool != 'neofetch' and (effective_neofetch_shim | bool)) else ('TIDAK DIPERLUKAN (native neofetch)' if selected_sysinfo_tool == 'neofetch' else 'NONAKTIF') }}"
+          - "[NEOFETCH REPORT] Version Output : {{ ['check-mode (dry-run)'] if ansible_check_mode else (test_sysinfo_ver.stdout_lines | default([])) }}"
+          - "=================================================================="
