@@ -1,0 +1,352 @@
+---
+- name: Stage 22 | Configure Centralized Host Firewall (Default-Deny, Anti-Lockout)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_fw_ssh_port: "{{ firewall_ssh_port | default(ssh_target_port | default(20022)) | int }}"
+    effective_fw_web: "{{ firewall_enable_web_ports | default(false) | bool }}"
+    effective_fw_prom: "{{ firewall_open_prometheus | default(false) | bool }}"
+    effective_fw_ne: "{{ firewall_open_node_exporter | default(false) | bool }}"
+    effective_fw_grafana: "{{ firewall_open_grafana | default(false) | bool }}"
+    effective_prom_port: "{{ prometheus_port | default(9090) | int }}"
+    effective_ne_port: "{{ node_exporter_port | default(9100) | int }}"
+    effective_grafana_port: "{{ grafana_http_port | default(3000) | int }}"
+
+  tasks:
+    # ==================================================================
+    # 1. DETEKSI PORT SSH AKTIF SAAT INI (ANTI-LOCKOUT) & SUSUN PORT
+    # ==================================================================
+    - name: Detect whether SSH daemon is currently listening on port 22
+      ansible.builtin.shell: |
+        (ss -tlnH 2>/dev/null | awk '{print $4}' | grep -qE '[:.]22$') || \
+        (sshd -T 2>/dev/null | grep -qx 'port 22')
+      register: ssh_port22_active_check
+      failed_when: false
+      changed_when: false
+
+    - name: Compute allowed TCP/UDP ports and anti-lockout port 22 retention
+      ansible.builtin.set_fact:
+        keep_legacy_port_22: "{{ (ssh_port22_active_check.rc == 0) and (effective_fw_ssh_port != 22) }}"
+        effective_allowed_tcp_ports: >-
+          {{
+            (
+              [effective_fw_ssh_port]
+              + ([22] if ((ssh_port22_active_check.rc == 0) and (effective_fw_ssh_port != 22)) else [])
+              + ([80, 443] if effective_fw_web else [])
+              + ([effective_prom_port] if effective_fw_prom else [])
+              + ([effective_ne_port] if effective_fw_ne else [])
+              + ([effective_grafana_port] if effective_fw_grafana else [])
+              + (firewall_extra_tcp_ports | default([]))
+            ) | map('int') | unique | sort
+          }}
+        effective_allowed_udp_ports: >-
+          {{
+            (
+              ([443] if effective_fw_web else [])
+              + (firewall_extra_udp_ports | default([]))
+            ) | map('int') | unique | sort
+          }}
+
+    # ==================================================================
+    # 2. DEBIAN & ARCHLINUX FAMILIES -> UFW
+    # ==================================================================
+    - name: Debian Family | Install ufw
+      ansible.builtin.package:
+        name: ufw
+        state: present
+      when: ansible_os_family == "Debian"
+
+    - name: Archlinux Family | Install ufw via pacman
+      ansible.builtin.command: pacman -Sy --noconfirm --needed ufw
+      when: ansible_os_family == "Archlinux"
+      register: arch_ufw_install
+      changed_when: "'there is nothing to do' not in arch_ufw_install.stdout"
+
+    - name: UFW | Read current ufw status
+      ansible.builtin.command: ufw status verbose
+      when: ansible_os_family in ["Debian", "Archlinux"]
+      register: ufw_current_status
+      changed_when: false
+      failed_when: false
+
+    - name: UFW | Configure default-deny incoming and allow outgoing
+      ansible.builtin.shell: |
+        ufw default deny incoming
+        ufw default allow outgoing
+      when:
+        - ansible_os_family in ["Debian", "Archlinux"]
+        - "'Default: deny (incoming), allow (outgoing)' not in (ufw_current_status.stdout | default(''))"
+      changed_when: true
+
+    - name: UFW | Allow configured TCP ports
+      ansible.builtin.command: "ufw allow {{ item }}/tcp"
+      loop: "{{ effective_allowed_tcp_ports }}"
+      when:
+        - ansible_os_family in ["Debian", "Archlinux"]
+        - (ufw_current_status.stdout | default('') | regex_search('(?m)^' ~ (item | string) ~ '/tcp\\b.*ALLOW')) is none
+      changed_when: true
+
+    - name: UFW | Allow configured UDP ports
+      ansible.builtin.command: "ufw allow {{ item }}/udp"
+      loop: "{{ effective_allowed_udp_ports }}"
+      when:
+        - ansible_os_family in ["Debian", "Archlinux"]
+        - (effective_allowed_udp_ports | length) > 0
+        - (ufw_current_status.stdout | default('') | regex_search('(?m)^' ~ (item | string) ~ '/udp\\b.*ALLOW')) is none
+      changed_when: true
+
+    - name: UFW | Remove legacy port 22 rules once SSH is no longer listening on port 22
+      ansible.builtin.shell: |
+        changed=0
+        for rule in "22/tcp" "OpenSSH" "ssh"; do
+          if ufw status | grep -qE "^${rule}\b"; then
+            ufw delete allow "$rule" && changed=1
+          fi
+        done
+        if [ "$changed" -eq 1 ]; then echo "REMOVED_22"; fi
+      when:
+        - ansible_os_family in ["Debian", "Archlinux"]
+        - not (keep_legacy_port_22 | bool)
+        - effective_fw_ssh_port != 22
+      register: ufw_remove_22
+      changed_when: "'REMOVED_22' in (ufw_remove_22.stdout | default(''))"
+
+    - name: UFW | Enable firewall if inactive
+      ansible.builtin.command: ufw --force enable
+      when:
+        - ansible_os_family in ["Debian", "Archlinux"]
+        - "'Status: active' not in (ufw_current_status.stdout | default(''))"
+      changed_when: true
+
+    - name: UFW | Ensure ufw service is enabled and started
+      ansible.builtin.service:
+        name: ufw
+        enabled: true
+        state: started
+      when: ansible_os_family in ["Debian", "Archlinux"]
+
+    # ==================================================================
+    # 3. REDHAT & SUSE FAMILIES -> FIREWALLD
+    # ==================================================================
+    - name: RedHat Family | Install firewalld
+      ansible.builtin.package:
+        name: firewalld
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: SUSE Family | Install firewalld via zypper
+      ansible.builtin.command: zypper --non-interactive install -y firewalld
+      when: ansible_os_family == "Suse"
+      register: suse_firewalld_install
+      changed_when: "'Nothing to do.' not in suse_firewalld_install.stdout"
+
+    - name: firewalld | Ensure firewalld service is enabled and started
+      ansible.builtin.service:
+        name: firewalld
+        enabled: true
+        state: started
+      when: ansible_os_family in ["RedHat", "Suse"]
+
+    - name: firewalld | Read current permanent ports and services
+      ansible.builtin.shell: |
+        echo "PORTS:$(firewall-cmd --permanent --list-ports)"
+        echo "SERVICES:$(firewall-cmd --permanent --list-services)"
+      when: ansible_os_family in ["RedHat", "Suse"]
+      register: fw_perm_current
+      changed_when: false
+
+    - name: firewalld | Allow configured TCP ports permanently
+      ansible.builtin.command: "firewall-cmd --permanent --add-port={{ item }}/tcp"
+      loop: "{{ effective_allowed_tcp_ports }}"
+      when:
+        - ansible_os_family in ["RedHat", "Suse"]
+        - ((fw_perm_current.stdout | default('')) | regex_search('(^|\\s|:)' ~ (item | string) ~ '/tcp(\\s|$)')) is none
+      register: fw_add_tcp
+      changed_when: true
+
+    - name: firewalld | Allow configured UDP ports permanently
+      ansible.builtin.command: "firewall-cmd --permanent --add-port={{ item }}/udp"
+      loop: "{{ effective_allowed_udp_ports }}"
+      when:
+        - ansible_os_family in ["RedHat", "Suse"]
+        - (effective_allowed_udp_ports | length) > 0
+        - ((fw_perm_current.stdout | default('')) | regex_search('(^|\\s|:)' ~ (item | string) ~ '/udp(\\s|$)')) is none
+      register: fw_add_udp
+      changed_when: true
+
+    - name: firewalld | Remove default ssh service and port 22 once SSH moved away from port 22
+      ansible.builtin.shell: |
+        changed=0
+        if firewall-cmd --permanent --query-service=ssh >/dev/null 2>&1; then
+          firewall-cmd --permanent --remove-service=ssh && changed=1
+        fi
+        if firewall-cmd --permanent --query-port=22/tcp >/dev/null 2>&1; then
+          firewall-cmd --permanent --remove-port=22/tcp && changed=1
+        fi
+        if [ "$changed" -eq 1 ]; then echo "REMOVED_22"; fi
+      when:
+        - ansible_os_family in ["RedHat", "Suse"]
+        - not (keep_legacy_port_22 | bool)
+        - effective_fw_ssh_port != 22
+      register: fw_remove_22
+      changed_when: "'REMOVED_22' in (fw_remove_22.stdout | default(''))"
+
+    - name: firewalld | Reload firewalld when permanent rules changed
+      ansible.builtin.command: firewall-cmd --reload
+      when:
+        - ansible_os_family in ["RedHat", "Suse"]
+        - (fw_add_tcp.changed | default(false)) or (fw_add_udp.changed | default(false)) or (fw_remove_22.changed | default(false))
+      changed_when: true
+
+    # ==================================================================
+    # 4. ALPINE & GENTOO FAMILIES -> NFTABLES (DEDICATED TABLE ONLY)
+    # ==================================================================
+    - name: Alpine Family | Install nftables and nftables-openrc via apk
+      ansible.builtin.command: apk add --no-cache nftables nftables-openrc
+      when: ansible_os_family == "Alpine"
+      register: alpine_nft_install
+      changed_when: "'Installing' in alpine_nft_install.stdout"
+
+    - name: Gentoo Family | Install nftables via emerge
+      ansible.builtin.command: emerge --noreplace net-firewall/nftables
+      when: ansible_os_family == "Gentoo"
+      register: gentoo_nft_install
+      changed_when: "'>>> Installing' in gentoo_nft_install.stdout"
+
+    - name: nftables | Write dedicated table rules to /etc/infra-kit-firewall.nft
+      ansible.builtin.copy:
+        dest: /etc/infra-kit-firewall.nft
+        mode: "0600"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          # Never use "flush ruleset" here to preserve Docker/container/Fail2ban chains.
+          table inet infra_kit_filter {
+            chain input {
+              type filter hook input priority 0; policy drop;
+              ct state established,related accept
+              ct state invalid drop
+              iif "lo" accept
+              ip protocol icmp accept
+              ip6 nexthdr icmpv6 accept
+              tcp dport { {{ effective_allowed_tcp_ports | join(', ') }} } accept
+          {% if (effective_allowed_udp_ports | length) > 0 %}
+              udp dport { {{ effective_allowed_udp_ports | join(', ') }} } accept
+          {% endif %}
+            }
+            chain output {
+              type filter hook output priority 0; policy accept;
+            }
+          }
+      when: ansible_os_family in ["Alpine", "Gentoo"]
+      register: nft_config_file
+
+    - name: nftables | Check whether infra_kit_filter table is currently loaded
+      ansible.builtin.command: nft list table inet infra_kit_filter
+      when: ansible_os_family in ["Alpine", "Gentoo"]
+      register: nft_loaded_check
+      failed_when: false
+      changed_when: false
+
+    - name: nftables | Apply dedicated infra_kit_filter table without flushing existing ruleset
+      ansible.builtin.shell: |
+        nft list tables | grep -q 'inet infra_kit_filter' && nft delete table inet infra_kit_filter || true
+        nft -f /etc/infra-kit-firewall.nft
+      when:
+        - ansible_os_family in ["Alpine", "Gentoo"]
+        - (nft_config_file.changed | default(false)) or ((nft_loaded_check.rc | default(1)) != 0)
+      changed_when: true
+
+    - name: Alpine Family | Persist infra-kit table in /etc/nftables.nft
+      ansible.builtin.copy:
+        src: /etc/infra-kit-firewall.nft
+        dest: /etc/nftables.nft
+        remote_src: true
+        mode: "0600"
+      when: ansible_os_family == "Alpine"
+
+    - name: nftables | Ensure nftables service is enabled and started
+      ansible.builtin.service:
+        name: nftables
+        enabled: true
+        state: started
+      when: ansible_os_family in ["Alpine", "Gentoo"]
+
+    - name: Gentoo OpenRC | Persist active ruleset to /var/lib/nftables/rules-save
+      ansible.builtin.command: rc-service nftables save
+      when:
+        - ansible_os_family == "Gentoo"
+        - ansible_service_mgr != "systemd"
+        - (nft_config_file.changed | default(false)) or ((nft_loaded_check.rc | default(1)) != 0)
+      changed_when: true
+
+    # ==================================================================
+    # 5. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Self-Test | Read active firewall status (ufw)
+      ansible.builtin.command: ufw status verbose
+      when: ansible_os_family in ["Debian", "Archlinux"]
+      register: fw_status_ufw
+      changed_when: false
+
+    - name: Self-Test | Read active firewall status (firewalld)
+      ansible.builtin.command: firewall-cmd --list-all
+      when: ansible_os_family in ["RedHat", "Suse"]
+      register: fw_status_firewalld
+      changed_when: false
+
+    - name: Self-Test | Read active firewall status (nftables)
+      ansible.builtin.command: nft list table inet infra_kit_filter
+      when: ansible_os_family in ["Alpine", "Gentoo"]
+      register: fw_status_nftables
+      changed_when: false
+
+    - name: Self-Test | Normalize firewall output and backend name
+      ansible.builtin.set_fact:
+        fw_backend: >-
+          {{
+            'ufw' if ansible_os_family in ['Debian', 'Archlinux']
+            else ('firewalld' if ansible_os_family in ['RedHat', 'Suse'] else 'nftables')
+          }}
+        fw_status_output: >-
+          {{
+            fw_status_ufw.stdout if ansible_os_family in ['Debian', 'Archlinux']
+            else (fw_status_firewalld.stdout if ansible_os_family in ['RedHat', 'Suse'] else fw_status_nftables.stdout)
+          }}
+        fw_status_lines: >-
+          {{
+            fw_status_ufw.stdout_lines if ansible_os_family in ['Debian', 'Archlinux']
+            else (fw_status_firewalld.stdout_lines if ansible_os_family in ['RedHat', 'Suse'] else fw_status_nftables.stdout_lines)
+          }}
+
+    - name: Self-Test | Assert every allowed TCP port is open with word-boundary match
+      ansible.builtin.assert:
+        that:
+          - "(fw_status_output | regex_search('(^|[^0-9])' ~ (item | string) ~ '([^0-9]|$)')) is not none"
+        fail_msg: "GAGAL: Port TCP {{ item }} belum terbuka pada firewall ({{ fw_backend }})! Output: {{ fw_status_output }}"
+        success_msg: "SUKSES: Port TCP {{ item }} terbuka pada firewall ({{ fw_backend }})."
+      loop: "{{ effective_allowed_tcp_ports }}"
+
+    - name: Self-Test | Assert every allowed UDP port is open with word-boundary match
+      ansible.builtin.assert:
+        that:
+          - "(fw_status_output | regex_search('(^|[^0-9])' ~ (item | string) ~ '([^0-9]|$)')) is not none"
+        fail_msg: "GAGAL: Port UDP {{ item }} belum terbuka pada firewall ({{ fw_backend }})!"
+        success_msg: "SUKSES: Port UDP {{ item }} terbuka pada firewall ({{ fw_backend }})."
+      loop: "{{ effective_allowed_udp_ports }}"
+      when: (effective_allowed_udp_ports | length) > 0
+
+    - name: Self-Test Summary | Display Firewall report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[FIREWALL REPORT] Host        : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[FIREWALL REPORT] Backend     : {{ fw_backend }}"
+          - "[FIREWALL REPORT] Policy      : default deny incoming / allow outgoing"
+          - "[FIREWALL REPORT] Allowed TCP : {{ effective_allowed_tcp_ports | join(', ') }}"
+          - "[FIREWALL REPORT] Allowed UDP : {{ (effective_allowed_udp_ports | join(', ')) if (effective_allowed_udp_ports | length > 0) else 'None' }}"
+          - "[FIREWALL REPORT] Port 22     : {{ 'DIPERTAHANKAN SEMENTARA (sshd masih listen di 22; jalankan ulang firewall setelah ssh-hardening untuk menghapus rule 22)' if (keep_legacy_port_22 | bool) else 'TIDAK DIIZINKAN / DIHAPUS' }}"
+          - "[FIREWALL REPORT] Active Rules:"
+          - "{{ fw_status_lines }}"
+          - "=================================================================="

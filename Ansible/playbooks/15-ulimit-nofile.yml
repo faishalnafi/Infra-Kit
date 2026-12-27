@@ -1,0 +1,172 @@
+---
+- name: Stage 15 | Configure System Open Files Limits (ulimit nofile & fs.file-max)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    ulimit_nofile_soft: 65535
+    ulimit_nofile_hard: 65535
+    sysctl_fs_file_max: 2097152
+
+  tasks:
+    - name: Detect container guest context
+      ansible.builtin.set_fact:
+        is_container_guest: >-
+          {{
+            (ansible_virtualization_role | default('') == 'guest') and
+            (ansible_virtualization_type | default('') in ['docker', 'lxc', 'podman', 'openvz', 'container'])
+          }}
+
+    # ==================================================================
+    # 1. PAM LIMITS (/etc/security/limits.d)
+    # ==================================================================
+    - name: Ensure /etc/security/limits.d directory exists
+      ansible.builtin.file:
+        path: /etc/security/limits.d
+        state: directory
+        mode: "0755"
+
+    - name: PAM | Deploy /etc/security/limits.d/99-infra-kit-nofile.conf
+      ansible.builtin.copy:
+        dest: /etc/security/limits.d/99-infra-kit-nofile.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          *    soft nofile {{ ulimit_nofile_soft }}
+          *    hard nofile {{ ulimit_nofile_hard }}
+          root soft nofile {{ ulimit_nofile_soft }}
+          root hard nofile {{ ulimit_nofile_hard }}
+
+    # ==================================================================
+    # 2. SYSTEMD LIMITS (TIDAK PERNAH MENURUNKAN HARD LIMIT BAWAAN)
+    # ==================================================================
+    - name: systemd | Read current DefaultLimitNOFILE values
+      ansible.builtin.command: systemctl show --property=DefaultLimitNOFILE,DefaultLimitNOFILESoft --value
+      when: ansible_service_mgr == "systemd"
+      register: current_systemd_nofile
+      changed_when: false
+
+    - name: systemd | Compute effective hard limit (never lower OS default)
+      ansible.builtin.set_fact:
+        effective_systemd_hard: >-
+          {{
+            [
+              (ulimit_nofile_hard | int),
+              ((current_systemd_nofile.stdout_lines[0] | default(0)) if ((current_systemd_nofile.stdout_lines[0] | default('')) is match('^[0-9]+$')) else 0) | int
+            ] | max
+          }}
+      when: ansible_service_mgr == "systemd"
+
+    - name: systemd | Ensure system.conf.d and user.conf.d directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/systemd/system.conf.d
+        - /etc/systemd/user.conf.d
+      when: ansible_service_mgr == "systemd"
+
+    - name: systemd | Deploy DefaultLimitNOFILE drop-in for system manager
+      ansible.builtin.copy:
+        dest: /etc/systemd/system.conf.d/99-infra-kit-limits.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          [Manager]
+          DefaultLimitNOFILE={{ ulimit_nofile_soft }}:{{ effective_systemd_hard }}
+      when: ansible_service_mgr == "systemd"
+      register: systemd_sys_limits
+
+    - name: systemd | Deploy DefaultLimitNOFILE drop-in for user manager
+      ansible.builtin.copy:
+        dest: /etc/systemd/user.conf.d/99-infra-kit-limits.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          [Manager]
+          DefaultLimitNOFILE={{ ulimit_nofile_soft }}:{{ effective_systemd_hard }}
+      when: ansible_service_mgr == "systemd"
+      register: systemd_usr_limits
+
+    - name: systemd | Re-execute systemd manager to apply DefaultLimitNOFILE
+      ansible.builtin.command: systemctl daemon-reexec
+      when:
+        - ansible_service_mgr == "systemd"
+        - (systemd_sys_limits.changed | default(false)) or (systemd_usr_limits.changed | default(false))
+      changed_when: true
+
+    # ==================================================================
+    # 3. OPENRC & KERNEL FILE-MAX
+    # ==================================================================
+    - name: Alpine OpenRC | Configure rc_ulimit in /etc/rc.conf
+      ansible.builtin.lineinfile:
+        path: /etc/rc.conf
+        regexp: '^#?\s*rc_ulimit='
+        line: 'rc_ulimit="-n {{ ulimit_nofile_hard }}"'
+      when: ansible_os_family == "Alpine"
+
+    - name: Kernel | Ensure /etc/sysctl.d directory exists
+      ansible.builtin.file:
+        path: /etc/sysctl.d
+        state: directory
+        mode: "0755"
+      when: not (is_container_guest | bool)
+
+    - name: Kernel | Deploy /etc/sysctl.d/96-infra-kit-filemax.conf
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/96-infra-kit-filemax.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          fs.file-max = {{ sysctl_fs_file_max }}
+      when: not (is_container_guest | bool)
+      notify: Reload file-max sysctl
+
+    - name: Flush handlers to apply fs.file-max
+      ansible.builtin.meta: flush_handlers
+
+    # ==================================================================
+    # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Self-Test 1 | Verify PAM nofile drop-in file exists
+      ansible.builtin.stat:
+        path: /etc/security/limits.d/99-infra-kit-nofile.conf
+      register: pam_limits_stat
+
+    - name: Self-Test 2 | Check systemd DefaultLimitNOFILE
+      ansible.builtin.command: systemctl show --property=DefaultLimitNOFILE,DefaultLimitNOFILESoft
+      when: ansible_service_mgr == "systemd"
+      register: systemd_nofile_check
+      changed_when: false
+
+    - name: Self-Test 3 | Check kernel fs.file-max
+      ansible.builtin.command: sysctl -n fs.file-max
+      when: not (is_container_guest | bool)
+      register: kernel_filemax_check
+      changed_when: false
+
+    - name: Self-Test 4 | Assert PAM, systemd, and kernel file limits are active
+      ansible.builtin.assert:
+        that:
+          - "pam_limits_stat.stat.exists"
+          - "(ansible_service_mgr != 'systemd') or ((ulimit_nofile_soft | string) in (systemd_nofile_check.stdout | default('')))"
+          - "(is_container_guest | bool) or ((kernel_filemax_check.stdout | default('0') | int) >= (sysctl_fs_file_max | int))"
+        fail_msg: "GAGAL: Batas open files belum sesuai!"
+        success_msg: "SUKSES: Batas open files (PAM, systemd/OpenRC, & fs.file-max) aktif."
+
+    - name: Self-Test Summary | Display ulimit report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[ULIMIT REPORT] Host            : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[ULIMIT REPORT] PAM nofile      : {{ ulimit_nofile_soft }} (soft) / {{ ulimit_nofile_hard }} (hard)"
+          - "[ULIMIT REPORT] Service Manager : {{ systemd_nofile_check.stdout_lines if ansible_service_mgr == 'systemd' else ['OpenRC rc_ulimit -n ' ~ (ulimit_nofile_hard | string)] }}"
+          - "[ULIMIT REPORT] Kernel file-max : {{ kernel_filemax_check.stdout | default('N/A (container)') }}"
+          - "=================================================================="
+
+  handlers:
+    - name: Reload file-max sysctl
+      ansible.builtin.command: sysctl -e -p /etc/sysctl.d/96-infra-kit-filemax.conf
+      changed_when: true

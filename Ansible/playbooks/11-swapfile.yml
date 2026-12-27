@@ -1,0 +1,155 @@
+---
+- name: Stage 11 | Configure Emergency Swapfile
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    swap_file_path: "/swapfile"
+    swap_file_size_mb: 2048
+
+  tasks:
+    - name: Read /proc/swaps (portable across glibc and Alpine BusyBox)
+      ansible.builtin.slurp:
+        src: /proc/swaps
+      register: proc_swaps_raw
+      failed_when: false
+
+    - name: Detect root filesystem type
+      ansible.builtin.command: stat -f -c %T /
+      register: root_fs_type
+      changed_when: false
+      failed_when: false
+
+    - name: Check whether {{ swap_file_path }} already exists on disk
+      ansible.builtin.stat:
+        path: "{{ swap_file_path }}"
+      register: swapfile_stat
+
+    - name: Evaluate swap eligibility and existing swap status
+      ansible.builtin.set_fact:
+        proc_swaps_lines: "{{ (proc_swaps_raw.content | default('') | b64decode).splitlines()[1:] | reject('equalto', '') | list }}"
+        is_container_guest: >-
+          {{
+            (ansible_virtualization_role | default('') == 'guest') and
+            (ansible_virtualization_type | default('') in ['docker', 'lxc', 'podman', 'openvz', 'container'])
+          }}
+        swap_unsupported_fs: >-
+          {{
+            (root_fs_type.stdout | default('') | trim | lower) in ['zfs', 'overlayfs', 'tmpfs']
+          }}
+
+    - name: Set swap creation decision
+      ansible.builtin.set_fact:
+        has_active_swap: "{{ (proc_swaps_lines | length > 0) or ((ansible_swaptotal_mb | default(0) | int) > 0) }}"
+        should_create_swap: >-
+          {{
+            (proc_swaps_lines | length == 0) and
+            ((ansible_swaptotal_mb | default(0) | int) == 0) and
+            (not (is_container_guest | bool)) and
+            (not (swap_unsupported_fs | bool))
+          }}
+
+    - name: Check existing {{ swap_file_path }} swap signature if file exists but swap is inactive
+      ansible.builtin.command: "blkid -o value -s TYPE {{ swap_file_path }}"
+      when:
+        - should_create_swap | bool
+        - swapfile_stat.stat.exists | default(false)
+      register: existing_swap_sig
+      failed_when: false
+      changed_when: false
+
+    - name: Remove incomplete/unformatted leftover {{ swap_file_path }} before recreating
+      ansible.builtin.file:
+        path: "{{ swap_file_path }}"
+        state: absent
+      when:
+        - should_create_swap | bool
+        - swapfile_stat.stat.exists | default(false)
+        - (existing_swap_sig.stdout | default('') | trim) != 'swap' or (swapfile_stat.stat.size | default(0) | int) == 0
+
+    - name: Btrfs | Create swapfile safely (NoCOW / mkswapfile)
+      ansible.builtin.shell: |
+        if btrfs filesystem mkswapfile --help >/dev/null 2>&1; then
+          btrfs filesystem mkswapfile --size {{ swap_file_size_mb }}m {{ swap_file_path }}
+        else
+          truncate -s 0 {{ swap_file_path }}
+          chattr +C {{ swap_file_path }}
+          dd if=/dev/zero of={{ swap_file_path }} bs=1M count={{ swap_file_size_mb }} status=none
+          chmod 0600 {{ swap_file_path }}
+          mkswap {{ swap_file_path }}
+        fi
+      when:
+        - should_create_swap | bool
+        - "'btrfs' in (root_fs_type.stdout | default('') | lower)"
+      args:
+        creates: "{{ swap_file_path }}"
+
+    - name: Standard FS (ext4/xfs/etc.) | Create swapfile using dd and mkswap
+      ansible.builtin.shell: |
+        dd if=/dev/zero of={{ swap_file_path }} bs=1M count={{ swap_file_size_mb }} status=none
+        chmod 0600 {{ swap_file_path }}
+        mkswap {{ swap_file_path }}
+      when:
+        - should_create_swap | bool
+        - "'btrfs' not in (root_fs_type.stdout | default('') | lower)"
+      args:
+        creates: "{{ swap_file_path }}"
+
+    - name: Ensure strict permissions (0600) on {{ swap_file_path }}
+      ansible.builtin.file:
+        path: "{{ swap_file_path }}"
+        owner: root
+        group: root
+        mode: "0600"
+      when: should_create_swap | bool
+
+    - name: Enable newly prepared swapfile
+      ansible.builtin.command: "swapon {{ swap_file_path }}"
+      when: should_create_swap | bool
+      changed_when: true
+
+    - name: Persist swapfile in /etc/fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '^{{ swap_file_path }}\s+'
+        line: '{{ swap_file_path }} none swap sw 0 0'
+        state: present
+      when: should_create_swap | bool
+
+    - name: Self-Test 1 | Read /proc/swaps after configuration
+      ansible.builtin.slurp:
+        src: /proc/swaps
+      register: final_proc_swaps_raw
+      failed_when: false
+
+    - name: Self-Test 2 | Read memory summary via free -h
+      ansible.builtin.command: free -h
+      register: final_free
+      changed_when: false
+
+    - name: Parse final /proc/swaps entries
+      ansible.builtin.set_fact:
+        final_swap_entries: "{{ (final_proc_swaps_raw.content | default('') | b64decode).splitlines()[1:] | reject('equalto', '') | list }}"
+
+    - name: Self-Test 3 | Assert swap is active (non-container & supported filesystem)
+      ansible.builtin.assert:
+        that:
+          - "(final_swap_entries | length) > 0"
+        fail_msg: "GAGAL: Swap tidak aktif pada {{ inventory_hostname }}!"
+        success_msg: "SUKSES: Swap aktif pada {{ inventory_hostname }}."
+      when:
+        - not (is_container_guest | bool)
+        - not (swap_unsupported_fs | bool)
+
+    - name: Self-Test Summary | Display Swapfile report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[SWAPFILE REPORT] Host      : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[SWAPFILE REPORT] Root FS   : {{ root_fs_type.stdout | default('unknown') | trim }}"
+          - "[SWAPFILE REPORT] Aksi      : {{ 'DIAKTIFKAN ' ~ swap_file_size_mb ~ ' MB (' ~ swap_file_path ~ ')' if (should_create_swap | bool) else ('SUDAH ADA SWAP (DIPERTAHANKAN)' if (has_active_swap | bool) else 'DILEWATI (Container/ZFS)') }}"
+          - "[SWAPFILE REPORT] /proc/swaps: {{ final_swap_entries if (final_swap_entries | length > 0) else ['Tidak ada swap aktif'] }}"
+          - "[SWAPFILE REPORT] Free -h   :"
+          - "{{ final_free.stdout_lines }}"
+          - "=================================================================="

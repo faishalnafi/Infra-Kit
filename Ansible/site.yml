@@ -1,0 +1,115 @@
+---
+# Master Playbook (Modular 1 Playbook = 1 Perintah, Standar Korporasi)
+# Menjalankan seluruh 25 tahapan secara berurutan (anti-lockout & bebas duplikasi):
+#  1-3.  Update OS, EPEL repo (RedHat), Unattended Upgrades
+#  4-7.  Timezone WIB, NTP Chrony, Hostname (opsional), Admin User & Sudo
+#  8-15. Monitoring CLI Tools + sysstat, TCP BBR, Kernel Sysctl, Swapfile, VM Memory, Journald, Logrotate, ulimit/file-max
+# 16.    QEMU Guest Agent (khusus VM KVM/QEMU)
+# 17-19. Observability: Node Exporter (semua host), Prometheus Server & Grafana ([monitoring])
+# 20-25. Security Lockdown: Auditd, MAC (SELinux/AppArmor), Firewall terpusat, Fail2ban, Lock Users, SSH Hardening (22 -> 20022)
+#
+# Untuk menjalankan terpisah, panggil langsung file di folder playbooks/
+# atau gunakan --tags (mis. --tags monitoring / --tags security / --skip-tags monitoring).
+
+- name: Stage 1 | Update Linux Servers (All 6 OS Families)
+  ansible.builtin.import_playbook: playbooks/01-update-linux.yml
+  tags: [baseline, update]
+
+- name: Stage 2 | Enable EPEL Repository (RedHat Family except Fedora)
+  ansible.builtin.import_playbook: playbooks/02-epel-repo.yml
+  tags: [baseline, epel]
+
+- name: Stage 3 | Enable Automatic Security Updates (Unattended Upgrades)
+  ansible.builtin.import_playbook: playbooks/03-unattended-upgrades.yml
+  tags: [baseline, unattended-upgrades]
+
+- name: Stage 4 | Configure System Timezone (WIB / Asia/Jakarta)
+  ansible.builtin.import_playbook: playbooks/04-set-timezone.yml
+  tags: [baseline, timezone]
+
+- name: Stage 5 | Configure NTP Time Synchronization (Chrony)
+  ansible.builtin.import_playbook: playbooks/05-ntp-chrony.yml
+  tags: [baseline, ntp, chrony]
+
+- name: Stage 6 | Configure System Hostname & /etc/hosts (Optional in site.yml)
+  ansible.builtin.import_playbook: playbooks/06-set-hostname.yml
+  when: "site_manage_hostname | default(false) | bool"
+  tags: [baseline, hostname]
+
+- name: Stage 7 | Create Primary Admin User & Configure Sudo Privileges
+  ansible.builtin.import_playbook: playbooks/07-create-sudo-user.yml
+  tags: [baseline, users, sudo]
+
+- name: Stage 8 | Install System Monitoring Tools & Configure sysstat
+  ansible.builtin.import_playbook: playbooks/08-install-monitoring-tools.yml
+  tags: [tools, sysstat]
+
+- name: Stage 9 | Enable Kernel TCP BBR Congestion Control
+  ansible.builtin.import_playbook: playbooks/09-kernel-bbr.yml
+  tags: [kernel, bbr]
+
+- name: Stage 10 | Apply Kernel & Network Stack Hardening (sysctl)
+  ansible.builtin.import_playbook: playbooks/10-kernel-sysctl-hardening.yml
+  tags: [kernel, sysctl, security]
+
+- name: Stage 11 | Configure Emergency Swapfile
+  ansible.builtin.import_playbook: playbooks/11-swapfile.yml
+  tags: [storage, swap]
+
+- name: Stage 12 | Configure VM Memory Tuning (sysctl)
+  ansible.builtin.import_playbook: playbooks/12-vm-memory-sysctl.yml
+  tags: [kernel, memory]
+
+- name: Stage 13 | Configure systemd-journald Storage & Retention Limits
+  ansible.builtin.import_playbook: playbooks/13-journald-limits.yml
+  tags: [logging, journald]
+
+- name: Stage 14 | Install & Configure Logrotate
+  ansible.builtin.import_playbook: playbooks/14-logrotate.yml
+  tags: [logging, logrotate]
+
+- name: Stage 15 | Configure System Open Files Limits (ulimit nofile & fs.file-max)
+  ansible.builtin.import_playbook: playbooks/15-ulimit-nofile.yml
+  tags: [kernel, ulimit]
+
+- name: Stage 16 | Install & Enable QEMU Guest Agent (KVM/QEMU VMs)
+  ansible.builtin.import_playbook: playbooks/16-qemu-guest-agent.yml
+  tags: [virtualization, qemu-guest-agent]
+
+- name: Stage 17 | Install & Configure Prometheus Node Exporter (All Target Hosts)
+  ansible.builtin.import_playbook: playbooks/17-node-exporter.yml
+  tags: [monitoring, node-exporter]
+
+- name: Stage 18 | Install & Configure Prometheus Server (Monitoring Hosts)
+  ansible.builtin.import_playbook: playbooks/18-prometheus.yml
+  when: "(groups.get('monitoring', []) | length == 0) or (inventory_hostname in groups.get('monitoring', []))"
+  tags: [monitoring, prometheus]
+
+- name: Stage 19 | Install & Configure Grafana OSS (Monitoring Hosts)
+  ansible.builtin.import_playbook: playbooks/19-grafana.yml
+  when: "(groups.get('monitoring', []) | length == 0) or (inventory_hostname in groups.get('monitoring', []))"
+  tags: [monitoring, grafana]
+
+- name: Stage 20 | Install & Configure Auditd (CIS Baseline & Log Rotation)
+  ansible.builtin.import_playbook: playbooks/20-auditd.yml
+  tags: [security, auditd]
+
+- name: Stage 21 | Enforce Mandatory Access Control (SELinux / AppArmor)
+  ansible.builtin.import_playbook: playbooks/21-mac-security.yml
+  tags: [security, mac]
+
+- name: Stage 22 | Configure Centralized Host Firewall (Default-Deny)
+  ansible.builtin.import_playbook: playbooks/22-firewall.yml
+  tags: [security, firewall]
+
+- name: Stage 23 | Install & Configure Fail2ban Intrusion Prevention
+  ansible.builtin.import_playbook: playbooks/23-fail2ban.yml
+  tags: [security, fail2ban]
+
+- name: Stage 24 | Lock Root & Disable Non-Whitelisted Interactive Users
+  ansible.builtin.import_playbook: playbooks/24-lock-unauthorized-users.yml
+  tags: [security, lock-users]
+
+- name: Stage 25 | SSH Hardening (CIS) & Safe Port Migration (22 -> 20022)
+  ansible.builtin.import_playbook: playbooks/25-ssh-hardening.yml
+  tags: [security, ssh]

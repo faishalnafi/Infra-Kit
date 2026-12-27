@@ -1,0 +1,98 @@
+---
+- name: Stage 6 | Configure System Hostname & /etc/hosts
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # Default true saat dijalankan langsung sebagai playbook mandiri.
+    # Pada site.yml, tahapan ini dikontrol oleh site_manage_hostname (default false).
+    manage_hostname: true
+    target_hostname: "{{ inventory_hostname }}"
+
+  tasks:
+    - name: Validate target_hostname format (not empty and not a raw IP address)
+      ansible.builtin.assert:
+        that:
+          - "target_hostname | trim | length > 0"
+          - "target_hostname is not match('^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$')"
+          - "target_hostname is match('^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$')"
+        fail_msg: "GAGAL: target_hostname '{{ target_hostname }}' tidak valid atau berupa IP address mentah. Gunakan alias host yang valid di inventory.ini."
+      when: manage_hostname | bool
+
+    - name: Read current OS hostname
+      ansible.builtin.command: hostname
+      register: before_hostname_cmd
+      changed_when: false
+
+    - name: Set OS hostname via hostnamectl (systemd)
+      ansible.builtin.command: "hostnamectl set-hostname {{ target_hostname }}"
+      when:
+        - manage_hostname | bool
+        - ansible_service_mgr == "systemd"
+        - (before_hostname_cmd.stdout | trim) != target_hostname
+      changed_when: true
+
+    - name: Write /etc/hostname (non-systemd)
+      ansible.builtin.copy:
+        dest: /etc/hostname
+        mode: "0644"
+        content: "{{ target_hostname }}\n"
+      when:
+        - manage_hostname | bool
+        - ansible_service_mgr != "systemd"
+
+    - name: Apply OS hostname immediately (non-systemd)
+      ansible.builtin.command: "hostname {{ target_hostname }}"
+      when:
+        - manage_hostname | bool
+        - ansible_service_mgr != "systemd"
+        - (before_hostname_cmd.stdout | trim) != target_hostname
+      changed_when: true
+
+    - name: Check whether /etc/cloud/cloud.cfg.d directory exists (cloud-init guard)
+      ansible.builtin.stat:
+        path: /etc/cloud/cloud.cfg.d
+      register: cloud_init_dir_stat
+
+    - name: Prevent cloud-init from resetting hostname on reboot
+      ansible.builtin.copy:
+        dest: /etc/cloud/cloud.cfg.d/99-infra-kit-preserve-hostname.cfg
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          preserve_hostname: true
+      when:
+        - manage_hostname | bool
+        - cloud_init_dir_stat.stat.exists | default(false)
+
+    - name: Update 127.0.1.1 hostname mapping in /etc/hosts
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '^127\.0\.1\.1\s+'
+        line: "127.0.1.1 {{ target_hostname }} {{ target_hostname.split('.')[0] }}"
+        state: present
+      when: manage_hostname | bool
+
+    - name: Self-Test | Read current OS hostname after configuration
+      ansible.builtin.command: hostname
+      register: after_hostname_cmd
+      changed_when: false
+
+    - name: Self-Test | Assert OS hostname matches target_hostname
+      ansible.builtin.assert:
+        that:
+          - "(after_hostname_cmd.stdout | trim) == target_hostname"
+        fail_msg: "GAGAL: Hostname saat ini '{{ after_hostname_cmd.stdout | trim }}' != '{{ target_hostname }}'."
+        success_msg: "SUKSES: Hostname OS aktif adalah '{{ after_hostname_cmd.stdout | trim }}'."
+      when: manage_hostname | bool
+
+    - name: Self-Test Summary | Display Hostname report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[HOSTNAME REPORT] Host         : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[HOSTNAME REPORT] OS Hostname  : {{ after_hostname_cmd.stdout | trim }}"
+          - "[HOSTNAME REPORT] Cloud-Init   : {{ 'preserve_hostname=true' if (cloud_init_dir_stat.stat.exists | default(false)) else 'Tidak terdeteksi' }}"
+          - "[HOSTNAME REPORT] Status       : {{ 'DISINKRONKAN' if (manage_hostname | bool) else 'DIPERTAHANKAN' }}"
+          - "=================================================================="
