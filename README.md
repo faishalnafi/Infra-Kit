@@ -8,11 +8,12 @@ Reusable Infrastructure as Code (IaC) templates, modular Ansible playbooks, cont
 ```text
 Infra-Kit/
 ├── AI-Infra/                         # Blueprint infrastruktur AI/LLM & inference stack
-├── Ansible/                          # Playbook automasi server Linux modular (Stage 1 s.d. Stage 32)
+├── Ansible/                          # Playbook automasi server Linux modular (Stage 1 s.d. Stage 37)
 │   ├── ansible.cfg                   # Konfigurasi global Ansible (inventory, YAML output, timer)
 │   ├── inventory.ini.example         # Template daftar host, grup, & kredensial SSH
 │   ├── group_vars/all.yml            # Pengaturan variabel default bersama
-│   ├── site.yml                      # Master playbook (orkestrasi Stage 1–25 & Opt-in 26–32)
+│   ├── wireguard-clients/            # Template & penyimpanan hasil konfigurasi WireGuard client
+│   ├── site.yml                      # Master playbook (orkestrasi Stage 1–25 & Opt-in 26–37)
 │   └── playbooks/                    # Playbook modular (1 playbook = 1 perintah)
 ├── Architecture/                     # Diagram topologi, ADR, & desain sistem
 ├── Databases/                        # Konfigurasi, tuning, & blueprint backup database
@@ -76,7 +77,7 @@ Seluruh playbook mendukung init system **`systemd`** dan **`OpenRC`** lintas 6 f
 | 24 | `playbooks/24-lock-unauthorized-users.yml` | Kunci `root` & user interaktif di luar whitelist | `security`, `lock-users` |
 | 25 | `playbooks/25-ssh-hardening.yml` | Hardening CIS SSH & migrasi aman port `22` → `20022` | `security`, `ssh` |
 
-### B. Modul Workload & Control Panel Opt-In (Tag `never`: Stage 26–32)
+### B. Modul Workload, Panel, VPN & IaC Opt-In (Tag `never`: Stage 26–37)
 
 Hanya berjalan bila dipanggil langsung atau memakai `--tags`:
 
@@ -89,6 +90,11 @@ Hanya berjalan bila dipanggil langsung atau memakai `--tags`:
 | 30 | `playbooks/30-dokploy.yml` | Pasang Dokploy PaaS (Debian/RedHat `x86_64`/`arm64`) | `never`, `dokploy` |
 | 31 | `playbooks/31-aapanel.yml` | Pasang aaPanel unattended (VPS bersih, OS resmi) | `never`, `aapanel` |
 | 32 | `playbooks/32-cyberpanel.yml` | Pasang CyberPanel OpenLiteSpeed unattended (VPS bersih, OS resmi) | `never`, `cyberpanel` |
+| 33 | `playbooks/33-tailscale.yml` | Pasang Tailscale Mesh VPN (repo resmi, opsional auth key) | `never`, `tailscale` |
+| 34 | `playbooks/34-wireguard-server.yml` | Pasang WireGuard VPN Server + NAT & simpan info endpoint | `never`, `wireguard-server` |
+| 35 | `playbooks/35-wireguard-clients.yml` | Pasang WireGuard Clients, simpan `.conf` ke `wireguard-clients/`, & auto-connect | `never`, `wireguard-clients` |
+| 36 | `playbooks/36-ansible.yml` | Pasang Ansible + Python3 (+ Git/sshpass) | `never`, `ansible` |
+| 37 | `playbooks/37-terraform.yml` | Pasang HashiCorp Terraform CLI (repo resmi / binary terverifikasi SHA256) | `never`, `terraform` |
 
 ---
 
@@ -98,7 +104,7 @@ Hanya berjalan bila dipanggil langsung atau memakai `--tags`:
 - **Control node:** Ansible dan Python 3 terpasang.
 - **Target host:** Akses SSH aktif, Python tersedia, serta user dengan hak `sudo`.
 
-Masuk ke direktori `Ansible/`, salin template inventory, dan sesuaikan alamat IP, user SSH, serta grup opsional (`[monitoring]`, `[swarm_managers]`, `[swarm_workers]`):
+Masuk ke direktori `Ansible/`, salin template inventory, dan sesuaikan alamat IP, user SSH, serta grup opsional (`[monitoring]`, `[swarm_managers]`, `[swarm_workers]`, `[wireguard_server]`, `[wireguard_clients]`):
 
 ```bash
 cd Ansible
@@ -109,11 +115,14 @@ cp inventory.ini.example inventory.ini
 Nilai default aman sudah disiapkan di `Ansible/group_vars/all.yml` dan dapat diubah di file tersebut atau di-override saat runtime dengan `-e`:
 - **Akun & SSH:** `primary_user` (`nafi`), `primary_user_password` (**wajib diisi saat eksekusi** via `-e` atau Ansible Vault), `primary_user_ssh_pubkey`, `allowed_login_users`, `ssh_target_port` (`20022`).
 - **Hostname pada `site.yml`:** `site_manage_hostname: false` (ubah ke `true` jika ingin `site.yml` ikut menyamakan hostname VPS).
+- **Mesh & VPN (`33`–`35`):** `tailscale_auth_key` (opsional, untuk join otomatis tanpa login interaktif), `wireguard_interface` (`wg0`), `wireguard_port` (`51820`), `wireguard_subnet` (`10.8.0.0/24`), `wireguard_client_allowed_ips`, `wireguard_client_dns`. Template dan hasil file `.conf` client tersimpan di `Ansible/wireguard-clients/` (lihat `Ansible/wireguard-clients/clients.yml.example`).
+- **IaC Control Node (`36`–`37`):** `terraform_version` (`1.17.3`), `terraform_install_method` (`auto` | `binary`).
 - **Port Firewall Terpusat (`22-firewall.yml`):** secara default hanya membuka port SSH (`20022`). Aktifkan sesuai kebutuhan layanan:
   - `firewall_enable_web_ports: true` (port `80`, `443`)
   - `firewall_open_prometheus: true` (`9090`), `firewall_open_node_exporter: true` (`9100`), `firewall_open_grafana: true` (`3000`)
   - `firewall_open_docker_swarm: true` (`2377/tcp`, `7946/tcp+udp`, `4789/udp`)
   - `firewall_open_portainer: true` (`9443`), `firewall_open_npm_admin: true` (`81`), `firewall_open_dokploy: true` (`3000`), `firewall_open_aapanel: true` (`7800`), `firewall_open_cyberpanel: true` (`7080`, `8090`)
+  - `firewall_open_tailscale: true` (`41641/udp`), `firewall_open_wireguard: true` (`51820/udp`)
   - `firewall_extra_tcp_ports` / `firewall_extra_udp_ports` untuk port kustom tambahan.
 
 ### 3. Menjalankan Seluruh Baseline Sekaligus (`site.yml`)
@@ -149,7 +158,7 @@ ansible-playbook site.yml --tags monitoring
 ansible-playbook site.yml --tags security
 ansible-playbook site.yml --skip-tags monitoring
 
-# Menjalankan modul opt-in (container & control panel)
+# Menjalankan modul opt-in (container, control panel, & VPN)
 ansible-playbook playbooks/26-docker.yml
 ansible-playbook playbooks/27-docker-swarm.yml
 ansible-playbook playbooks/28-portainer.yml
@@ -157,6 +166,11 @@ ansible-playbook playbooks/29-nginx-proxy-manager.yml
 ansible-playbook playbooks/30-dokploy.yml
 ansible-playbook playbooks/31-aapanel.yml
 ansible-playbook playbooks/32-cyberpanel.yml
+ansible-playbook playbooks/33-tailscale.yml -e "tailscale_auth_key=<TS_AUTH_KEY>"
+ansible-playbook playbooks/34-wireguard-server.yml -l wireguard_server
+ansible-playbook playbooks/35-wireguard-clients.yml -l wireguard_clients
+ansible-playbook playbooks/36-ansible.yml
+ansible-playbook playbooks/37-terraform.yml
 
 # Atau panggil opt-in melalui site.yml
 ansible-playbook site.yml --tags docker,docker-swarm,portainer
@@ -164,6 +178,9 @@ ansible-playbook site.yml --tags docker,nginx-proxy-manager
 ansible-playbook site.yml --tags dokploy
 ansible-playbook site.yml --tags aapanel
 ansible-playbook site.yml --tags cyberpanel
+ansible-playbook site.yml --tags tailscale
+ansible-playbook site.yml --tags wireguard-server,wireguard-clients
+ansible-playbook site.yml --tags ansible,terraform
 ```
 
 ### 5. Mengakses Layanan Web Internal (SSH Tunnel)
