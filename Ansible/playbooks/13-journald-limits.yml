@@ -1,0 +1,85 @@
+---
+- name: Stage 13 | Configure systemd-journald Storage & Retention Limits
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    journald_system_max_use: "500M"
+    journald_runtime_max_use: "100M"
+    journald_system_max_file_size: "50M"
+    journald_max_retention_sec: "1month"
+    journald_compress: "yes"
+
+  tasks:
+    - name: systemd-journald | Ensure /etc/systemd/journald.conf.d and /var/log/journal exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/systemd/journald.conf.d
+        - /var/log/journal
+      when: ansible_service_mgr == "systemd"
+
+    - name: systemd-journald | Deploy /etc/systemd/journald.conf.d/99-infra-kit-limits.conf
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/99-infra-kit-limits.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          [Journal]
+          Storage=persistent
+          Compress={{ journald_compress }}
+          SystemMaxUse={{ journald_system_max_use }}
+          RuntimeMaxUse={{ journald_runtime_max_use }}
+          SystemMaxFileSize={{ journald_system_max_file_size }}
+          MaxRetentionSec={{ journald_max_retention_sec }}
+      when: ansible_service_mgr == "systemd"
+      notify: Restart systemd-journald
+
+    - name: Flush handlers to apply systemd-journald configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: systemd-journald | Vacuum existing logs to respect size and retention cap
+      ansible.builtin.command: "journalctl --vacuum-size={{ journald_system_max_use }} --vacuum-time=30d"
+      when: ansible_service_mgr == "systemd"
+      register: journald_vacuum
+      changed_when: "'Deleted archived journal' in (journald_vacuum.stdout ~ journald_vacuum.stderr)"
+
+    - name: Self-Test 1 | Check systemd-journald active status
+      ansible.builtin.command: systemctl is-active systemd-journald
+      when: ansible_service_mgr == "systemd"
+      register: journald_active
+      changed_when: false
+
+    - name: Self-Test 2 | Check current journald disk usage
+      ansible.builtin.command: journalctl --disk-usage
+      when: ansible_service_mgr == "systemd"
+      register: journald_usage
+      changed_when: false
+
+    - name: Self-Test 3 | Assert systemd-journald is active
+      ansible.builtin.assert:
+        that:
+          - "(journald_active.stdout | trim) == 'active'"
+        fail_msg: "GAGAL: systemd-journald tidak aktif!"
+        success_msg: "SUKSES: systemd-journald aktif dengan batas {{ journald_system_max_use }} / {{ journald_max_retention_sec }}."
+      when: ansible_service_mgr == "systemd"
+
+    - name: Self-Test Summary | Display Journald Limits report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[JOURNALD REPORT] Host             : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[JOURNALD REPORT] Status           : {{ 'AKTIF' if ansible_service_mgr == 'systemd' else 'DILEWATI (non-systemd)' }}"
+          - "[JOURNALD REPORT] SystemMaxUse     : {{ journald_system_max_use if ansible_service_mgr == 'systemd' else 'N/A' }}"
+          - "[JOURNALD REPORT] MaxRetentionSec  : {{ journald_max_retention_sec if ansible_service_mgr == 'systemd' else 'N/A' }}"
+          - "[JOURNALD REPORT] Journald Usage   : {{ journald_usage.stdout | default('N/A (non-systemd)') }}"
+          - "=================================================================="
+
+  handlers:
+    - name: Restart systemd-journald
+      ansible.builtin.service:
+        name: systemd-journald
+        state: restarted

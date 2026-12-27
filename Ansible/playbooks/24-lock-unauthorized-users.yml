@@ -1,0 +1,120 @@
+---
+- name: Stage 24 | Lock Root & Disable Non-Whitelisted Interactive Users
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    effective_primary_user: "{{ primary_user | default('nafi') }}"
+    effective_allowed_users: "{{ allowed_login_users | default(['nafi', 'siadmin', 'hiadmin', 'diadmin', 'niadmin', 'meadmin']) }}"
+    # Guard anti-lockout: jangan ubah shell user yang sedang dipakai Ansible (mis. 'ubuntu')
+    # saat masih dalam eksekusi SSH sesi bootstrap, kecuali diizinkan eksplisit.
+    lock_active_ansible_user: false
+
+  tasks:
+    # ==================================================================
+    # 1. PREFLIGHT ANTI-LOCKOUT GUARD
+    # ==================================================================
+    - name: Inspect /etc/passwd for all existing accounts
+      ansible.builtin.getent:
+        database: passwd
+
+    - name: Verify primary admin user '{{ effective_primary_user }}' has sudo privileges
+      ansible.builtin.command: "id {{ effective_primary_user }}"
+      register: primary_user_id_check
+      failed_when: false
+      changed_when: false
+
+    - name: Assert primary admin user exists with sudo/wheel before locking any account
+      ansible.builtin.assert:
+        that:
+          - "effective_primary_user in getent_passwd"
+          - "primary_user_id_check.rc == 0"
+          - "('sudo' in primary_user_id_check.stdout) or ('wheel' in primary_user_id_check.stdout)"
+        fail_msg: "GAGAL (Anti-Lockout): User '{{ effective_primary_user }}' belum dibuat atau belum masuk grup sudo/wheel. Jalankan playbooks/07-create-sudo-user.yml terlebih dahulu!"
+        success_msg: "Preflight aman: user '{{ effective_primary_user }}' tersedia dengan hak sudo."
+
+    # ==================================================================
+    # 2. HITUNG DAFTAR USER INTERAKTIF YANG HARUS DIKUNCI
+    # ==================================================================
+    - name: Collect root and interactive users (UID >= 1000 and < 65534)
+      ansible.builtin.shell: |
+        awk -F: '{
+          user=$1; uid=$3;
+          if (uid == 0 || (uid >= 1000 && uid < 65534)) {
+            print user
+          }
+        }' /etc/passwd
+      register: interactive_users_raw
+      changed_when: false
+
+    - name: Compute users to lock and check currently connected bootstrap ansible_user
+      ansible.builtin.set_fact:
+        current_conn_user: "{{ ansible_user | default(ansible_user_id | default('')) }}"
+        existing_allowed_users: "{{ getent_passwd.keys() | select('in', effective_allowed_users) | list }}"
+        raw_users_to_disable: "{{ interactive_users_raw.stdout_lines | reject('in', effective_allowed_users) | list }}"
+
+    - name: Filter active non-root ansible_user out of shell-disable list unless explicitly requested
+      ansible.builtin.set_fact:
+        skipped_active_bootstrap_user: >-
+          {{
+            current_conn_user
+            if (
+              (not (lock_active_ansible_user | bool)) and
+              (current_conn_user != 'root') and
+              (current_conn_user in raw_users_to_disable)
+            )
+            else ''
+          }}
+        users_to_disable: >-
+          {{
+            raw_users_to_disable
+            if (lock_active_ansible_user | bool or current_conn_user == 'root')
+            else (raw_users_to_disable | reject('equalto', current_conn_user) | list)
+          }}
+
+    - name: Lock root password (keep shell intact for sudo and system services)
+      ansible.builtin.user:
+        name: root
+        password_lock: true
+      when: "'root' in users_to_disable"
+
+    - name: Lock password and disable interactive shell for non-whitelisted users
+      ansible.builtin.user:
+        name: "{{ item }}"
+        password_lock: true
+        shell: /sbin/nologin
+      loop: "{{ users_to_disable | reject('equalto', 'root') | list }}"
+      when: (users_to_disable | reject('equalto', 'root') | list) | length > 0
+
+    # ==================================================================
+    # 3. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Self-Test 1 | Verify root password is locked in /etc/shadow
+      ansible.builtin.shell: "awk -F: '$1==\"root\" {print $2}' /etc/shadow"
+      register: root_shadow_check
+      changed_when: false
+      when: "'root' in users_to_disable"
+
+    - name: Self-Test 2 | Verify non-whitelisted human users have /sbin/nologin shell
+      ansible.builtin.getent:
+        database: passwd
+      register: passwd_after_lock
+
+    - name: Self-Test 3 | Assert root is locked and targeted non-whitelisted users are disabled
+      ansible.builtin.assert:
+        that:
+          - "('root' not in users_to_disable) or ((root_shadow_check.stdout | trim) is match('^(!|\\*)'))"
+          - "(users_to_disable | reject('equalto', 'root') | list | map('extract', ansible_facts.getent_passwd) | map(attribute=5) | reject('equalto', '/sbin/nologin') | list | length) == 0"
+        fail_msg: "GAGAL: Masih ada akun non-whitelist yang belum terkunci sempurna."
+        success_msg: "SUKSES: Akun root dan user non-whitelist terkunci aman."
+
+    - name: Self-Test Summary | Display User Lockout report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[USER LOCK REPORT] Host               : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[USER LOCK REPORT] Allowed Users      : {{ existing_allowed_users | join(', ') }}"
+          - "[USER LOCK REPORT] Locked Users       : {{ users_to_disable | join(', ') if (users_to_disable | length > 0) else 'None' }}"
+          - "[USER LOCK REPORT] Active Conn Guard  : {{ 'User bootstrap \"' ~ skipped_active_bootstrap_user ~ '\" dilewati agar sesi SSH tidak putus; jalankan ulang dengan ansible_user=' ~ effective_primary_user ~ ' untuk menguncinya' if (skipped_active_bootstrap_user | length > 0) else 'Tidak ada' }}"
+          - "=================================================================="
