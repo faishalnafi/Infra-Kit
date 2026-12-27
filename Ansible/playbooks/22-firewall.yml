@@ -17,6 +17,8 @@
     effective_fw_dokploy: "{{ firewall_open_dokploy | default(false) | bool }}"
     effective_fw_aapanel: "{{ firewall_open_aapanel | default(false) | bool }}"
     effective_fw_cyberpanel: "{{ firewall_open_cyberpanel | default(false) | bool }}"
+    effective_fw_tailscale: "{{ firewall_open_tailscale | default(false) | bool }}"
+    effective_fw_wireguard: "{{ firewall_open_wireguard | default(false) | bool }}"
     effective_prom_port: "{{ prometheus_port | default(9090) | int }}"
     effective_ne_port: "{{ node_exporter_port | default(9100) | int }}"
     effective_grafana_port: "{{ grafana_http_port | default(3000) | int }}"
@@ -26,6 +28,8 @@
     effective_dokploy_port: "{{ dokploy_port | default(3000) | int }}"
     effective_aapanel_port: "{{ aapanel_port | default(7800) | int }}"
     effective_cyberpanel_port: "{{ cyberpanel_port | default(8090) | int }}"
+    effective_tailscale_port: "{{ tailscale_port | default(41641) | int }}"
+    effective_wireguard_port: "{{ wireguard_port | default(51820) | int }}"
 
   tasks:
     # ==================================================================
@@ -66,6 +70,8 @@
             (
               ([443] if effective_fw_web else [])
               + ([7946, 4789] if effective_fw_swarm else [])
+              + ([effective_tailscale_port] if effective_fw_tailscale else [])
+              + ([effective_wireguard_port] if effective_fw_wireguard else [])
               + (firewall_extra_udp_ports | default([]))
             ) | map('int') | unique | sort
           }}

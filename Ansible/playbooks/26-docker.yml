@@ -34,8 +34,8 @@
         docker_deb_codename: >-
           {{
             (
-              (debian_os_release_raw.content | b64decode | regex_search('(?m)^UBUNTU_CODENAME=(.+)$', '\1') | first | default(''))
-              or (debian_os_release_raw.content | b64decode | regex_search('(?m)^VERSION_CODENAME=(.+)$', '\1') | first | default(''))
+              ((debian_os_release_raw.content | b64decode | regex_findall('(?m)^UBUNTU_CODENAME=(.+)$')) | default([''], true) | first)
+              or ((debian_os_release_raw.content | b64decode | regex_findall('(?m)^VERSION_CODENAME=(.+)$')) | default([''], true) | first)
               or ansible_distribution_release
             ) | regex_replace('["\r]', '') | trim
           }}

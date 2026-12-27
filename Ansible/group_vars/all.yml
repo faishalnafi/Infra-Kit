@@ -72,6 +72,33 @@ aapanel_port: 7800
 cyberpanel_port: 8090
 
 # ------------------------------------------------------------------------------
+# Opt-In Mesh & VPN (Tailscale & WireGuard)
+# ------------------------------------------------------------------------------
+tailscale_port: 41641
+tailscale_auth_key: ""
+tailscale_accept_routes: false
+tailscale_accept_dns: true
+tailscale_ssh: false
+tailscale_advertise_routes: ""
+tailscale_advertise_exit_node: false
+
+wireguard_interface: "wg0"
+wireguard_port: 51820
+wireguard_subnet: "10.8.0.0/24"
+wireguard_server_vpn_ip: "10.8.0.1"
+wireguard_server_endpoint: ""
+wireguard_server_public_key: ""
+wireguard_client_allowed_ips: "{{ wireguard_subnet }}"
+wireguard_client_dns: ""
+wireguard_client_keepalive: 25
+
+# ------------------------------------------------------------------------------
+# Opt-In IaC Control Node Tooling (Ansible & Terraform)
+# ------------------------------------------------------------------------------
+terraform_version: "1.17.3"
+terraform_install_method: "auto"
+
+# ------------------------------------------------------------------------------
 # Centralized Host Firewall (satu-satunya pengatur UFW / firewalld / nftables)
 # ------------------------------------------------------------------------------
 firewall_ssh_port: "{{ ssh_target_port }}"
@@ -85,5 +112,7 @@ firewall_open_npm_admin: false
 firewall_open_dokploy: false
 firewall_open_aapanel: false
 firewall_open_cyberpanel: false
+firewall_open_tailscale: false
+firewall_open_wireguard: false
 firewall_extra_tcp_ports: []
 firewall_extra_udp_ports: []

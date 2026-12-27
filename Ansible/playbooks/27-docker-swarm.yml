@@ -71,10 +71,10 @@
         owner: root
         group: root
         mode: "0644"
-        content: "{{ ((docker_daemon_raw.content | b64decode | from_json) | combine({'live-restore': false})) | to_nice_json }}\n"
+        content: "{{ ((((docker_daemon_raw.content | default('') | b64decode | trim) or '{}') | from_json) | combine({'live-restore': false})) | to_nice_json }}\n"
       when:
         - docker_daemon_stat.stat.exists
-        - ((docker_daemon_raw.content | b64decode | from_json).get('live-restore', false) | bool)
+        - (((((docker_daemon_raw.content | default('') | b64decode | trim) or '{}') | from_json).get('live-restore', false)) | bool)
       notify: Restart docker for swarm
 
     - name: Flush handlers if daemon.json was updated
