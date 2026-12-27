@@ -130,6 +130,46 @@ login_banner_ssh_path: "/etc/issue.net"
 login_banner_console_path: "/etc/issue"
 
 # ------------------------------------------------------------------------------
+# Opt-In System Info Fetcher CLI (41-neofetch.yml)
+# ------------------------------------------------------------------------------
+# auto: cari dari repo OS sesuai urutan preferensi, lalu fallback ke binary resmi Fastfetch SHA256 jika kosong.
+neofetch_install_method: "auto"
+neofetch_preferred_order:
+  - neofetch
+  - fastfetch
+  - screenfetch
+neofetch_create_cli_shim: true
+neofetch_fastfetch_fallback_version: "2.73.1"
+
+# ------------------------------------------------------------------------------
+# Opt-In GitLab Server (42-gitlab-swarm.yml & 43-gitlab-omnibus.yml)
+# ------------------------------------------------------------------------------
+gitlab_edition: "ce" # ce | ee
+gitlab_image_tag: "latest"
+gitlab_external_url: "" # kosong = otomatis dari IP/bind_host + port
+gitlab_http_port: 8929 # port HTTP default Docker Swarm (aman dari bentrok port 80)
+gitlab_omnibus_http_port: 80 # port HTTP default instalasi langsung di OS
+gitlab_ssh_port: 2224 # port SSH Git clone terpisah agar tidak bentrok port SSH host (22/20022)
+gitlab_swarm_bind_host: "127.0.0.1"
+gitlab_shm_size: "2g"
+gitlab_initial_root_password: "" # opsional (min 8 karakter via Vault/-e; kosong = auto-generate GitLab)
+gitlab_skip_hw_check: false
+gitlab_skip_conflict_check: false
+
+# ------------------------------------------------------------------------------
+# Opt-In Kubernetes Cluster (44-kubernetes.yml)
+# ------------------------------------------------------------------------------
+kubernetes_minor_version: "v1.32"
+kubernetes_pod_network_cidr: "10.244.0.0/16" # 10.244.0.0/16 (Flannel) atau 192.168.0.0/16 (Calico)
+kubernetes_service_cidr: "10.96.0.0/12"
+kubernetes_cni_plugin: "flannel" # flannel | calico | none
+kubernetes_calico_version: "v3.28.0"
+kubernetes_control_plane_endpoint: "" # opsional untuk multi-master HA (kosong = IP master pertama:6443)
+kubernetes_disable_swap: true
+kubernetes_allow_control_plane_scheduling: true
+kubernetes_skip_hw_check: false
+
+# ------------------------------------------------------------------------------
 # Centralized Host Firewall (satu-satunya pengatur UFW / firewalld / nftables)
 # ------------------------------------------------------------------------------
 firewall_ssh_port: "{{ ssh_target_port }}"
@@ -145,5 +185,9 @@ firewall_open_aapanel: false
 firewall_open_cyberpanel: false
 firewall_open_tailscale: false
 firewall_open_wireguard: false
+firewall_open_gitlab: false
+firewall_open_gitlab_ssh: false
+firewall_open_kubernetes: false
+firewall_open_kubernetes_nodeport: false
 firewall_extra_tcp_ports: []
 firewall_extra_udp_ports: []
