@@ -108,6 +108,28 @@ terraform_version: "1.17.3"
 terraform_install_method: "auto"
 
 # ------------------------------------------------------------------------------
+# Opt-In Dynamic MOTD / System Dashboard (39-motd-dashboard.yml)
+# & Pre-Login SSH/Console Banner (40-login-banner.yml)
+# ------------------------------------------------------------------------------
+motd_brand_title: "LintasAsia Group"
+motd_dashboard_subtitle: "System Dashboard"
+motd_disable_default_scripts: true
+motd_links:
+  - label: "Panduan"
+    url: "https://lintas.asia/docs"
+  - label: "Support"
+    url: "https://support.lintas.asia"
+  - label: "Infra"
+    url: "https://faishalnafi.com"
+
+login_banner_brand: "LintasAsia Group"
+login_banner_docs_url: "https://lintas.asia/docs"
+login_banner_support_url: "https://support.lintas.asia"
+login_banner_infra_url: "https://faishalnafi.com"
+login_banner_ssh_path: "/etc/issue.net"
+login_banner_console_path: "/etc/issue"
+
+# ------------------------------------------------------------------------------
 # Centralized Host Firewall (satu-satunya pengatur UFW / firewalld / nftables)
 # ------------------------------------------------------------------------------
 firewall_ssh_port: "{{ ssh_target_port }}"
