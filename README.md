@@ -239,6 +239,49 @@ Seluruh playbook mendeteksi `ansible_os_family` dan `ansible_service_mgr` (`syst
 - Menangani `ssh.socket` pada Ubuntu 24.04+ (menonaktifkan socket activation agar `Port` di `sshd_config` otoritatif) dan memastikan `/run/sshd` tersedia sebelum `sshd -t`.
 - **Migrasi 3 Tahap Aman (`22` → `20022`):** Membuka `20022` berdampingan dengan `22`, menguji koneksi Ansible nyata (`ping`) di port `20022`, menghapus seluruh konfigurasi `Port 22` (`sshd_config` & `sshd_config.d/*.conf`), memvalidasi `sshd -t` & `sshd -T` dengan CIS hardening (`PermitRootLogin no`, `AllowUsers`, `MaxAuthTries 3`, dll.), me-restart SSH, lalu memverifikasi `20022` aktif dan `22` tertutup.
 
+### 17. `playbooks/17-docker.yml` *(Opt-in)*
+- Memasang **Docker Engine**, **containerd**, **Buildx**, dan **Docker Compose Plugin** dari repositori resmi di seluruh **6 family induk Linux** (GPG key di `/etc/apt/keyrings/docker.gpg` pada Debian/Ubuntu).
+- Mengonfigurasi `/etc/docker/daemon.json` dengan rotasi log (`max-size: 50m`, `max-file: 3`) dan memasukkan user non-root (`nafi`) ke grup `docker` jika ada di host.
+- Self-test `docker --version`, `docker compose version`, dan `docker info` (`[DOCKER REPORT]`).
+- **Variabel penting:** `target_hosts`, `docker_users: ["nafi"]`, `docker_log_max_size: "50m"`, `docker_log_max_file: "3"`, `docker_live_restore: true`, `docker_daemon_extra_config: {}`.
+- **Tag pada `site.yml`:** `never`, `docker`.
+
+### 18. `playbooks/18-docker-swarm.yml` *(Opt-in)*
+- Menginisialisasi dan menggabungkan cluster **Docker Swarm** (mendukung multi-node lewat `[swarm_managers]` & `[swarm_workers]` maupun single-node fallback).
+- Otomatis menonaktifkan `live-restore` pada `/etc/docker/daemon.json` bila aktif (karena tidak kompatibel dengan Swarm) dan otomatis membuka port wajib Swarm (**`2377/tcp`**, **`7946/tcp+udp`**, **`4789/udp`**) di firewall aktif (`ufw`/`firewalld`/`nftables`).
+- Mengambil dan menggunakan join token dengan proteksi `no_log: true`.
+- Self-test `Swarm.LocalNodeState == active` & `docker node ls` (`[DOCKER SWARM REPORT]`).
+- **Variabel penting:** `target_hosts`, `swarm_advertise_addr`, `swarm_listen_addr: "0.0.0.0:2377"`, `swarm_open_firewall: true`, `swarm_manager_group: "swarm_managers"`, `swarm_worker_group: "swarm_workers"`.
+- **Tag pada `site.yml`:** `never`, `docker-swarm`.
+
+### 19. `playbooks/19-portainer.yml` *(Opt-in)*
+- Memasang **Portainer CE** (`portainer/portainer-ce:lts`) secara otomatis menyesuaikan mode **Standalone** atau **Swarm** (`portainer_mode: "auto"`, dilengkapi `portainer/agent:lts` di mode Swarm).
+- **Default aman:** UI HTTPS (`9443`) dibatasi ke `127.0.0.1` dan firewall tidak dibuka otomatis (pada mode Swarm juga memasang guard `DOCKER-USER`/`INPUT` non-loopback). Override dengan `-e "portainer_bind_host=0.0.0.0 portainer_open_firewall=true"` bila perlu akses langsung.
+- Self-test API HTTPS `/api/system/status` (`[PORTAINER REPORT]`).
+- **Variabel penting:** `target_hosts`, `portainer_mode: "auto"`, `portainer_image: "portainer/portainer-ce:lts"`, `portainer_agent_image: "portainer/agent:lts"`, `portainer_bind_host: "127.0.0.1"`, `portainer_https_port: 9443`, `portainer_enable_edge: false`, `portainer_edge_port: 8000`, `portainer_open_firewall: false`.
+- **Tag pada `site.yml`:** `never`, `portainer`.
+
+### 20. `playbooks/20-dokploy.yml` *(Opt-in)*
+- Memasang **Dokploy PaaS** secara idempoten (untuk OS family `Debian`/`RedHat` pada arsitektur `x86_64`/`aarch64`), lengkap dengan **deteksi konflik port** `80`, `443`, dan `3000` sebelum instalasi.
+- **Default aman:** port UI `3000` dilindungi dari akses non-loopback (`dokploy_bind_host: "127.0.0.1"`, `dokploy_open_firewall: false`) agar diakses melalui SSH tunnel atau domain reverse proxy.
+- Self-test `docker service ls` & kesiapan HTTP port `3000` (`[DOKPLOY REPORT]`).
+- **Variabel penting:** `target_hosts`, `dokploy_version: "latest"`, `dokploy_advertise_addr`, `dokploy_bind_host: "127.0.0.1"`, `dokploy_port: 3000`, `dokploy_open_firewall: false`, `dokploy_skip_conflict_check: false`.
+- **Tag pada `site.yml`:** `never`, `dokploy`.
+
+### 21. `playbooks/21-aapanel.yml` *(Opt-in)*
+- Memasang **aaPanel** secara *unattended* pada VPS bersih dengan **validasi OS resmi** (`Ubuntu 20/22/24/26`, `Debian 11/12/13`, `AlmaLinux/Rocky/RHEL/CentOS 8/9/10`) dan **guard anti-bentrok** (menolak jika Nginx, Apache, OpenLiteSpeed, CyberPanel, Dokploy, atau port `80/443` sudah terpakai).
+- Mendukung konfigurasi username/password opsional melalui `-e` atau Vault (`no_log: true`), tanpa pernah mencetak password ke output Ansible.
+- Self-test binary `BT-Panel`, status service `bt`, dan URL akses ter-sanitasi (`[AAPANEL REPORT]`).
+- **Variabel penting:** `target_hosts`, `aapanel_admin_user: ""`, `aapanel_admin_password: ""`, `aapanel_open_firewall: false`, `aapanel_skip_conflict_check: false`.
+- **Tag pada `site.yml`:** `never`, `aapanel`.
+
+### 22. `playbooks/22-cyberpanel.yml` *(Opt-in)*
+- Memasang **CyberPanel (OpenLiteSpeed)** secara *unattended* pada VPS bersih dengan **validasi OS resmi** (`Ubuntu 20/22/24`, `AlmaLinux/Rocky/RHEL 8/9`, `CloudLinux 8` — otomatis menolak Debian/Arch/Alpine/Gentoo/SUSE) dan **guard anti-bentrok**.
+- Secara default menggunakan opsi `-p r` (password acak aman tersimpan di `/root/.litespeed_password` pada server) atau override aman melalui `-e "cyberpanel_admin_password=..."` (`no_log: true`).
+- Self-test service `lscpd` + `lshttpd`/`lsws` dan endpoint HTTPS port `8090` (`[CYBERPANEL REPORT]`).
+- **Variabel penting:** `target_hosts`, `cyberpanel_webserver: "ols"`, `cyberpanel_install_full_services: "y"`, `cyberpanel_remote_mysql: "n"`, `cyberpanel_install_memcached: "y"`, `cyberpanel_install_redis: "y"`, `cyberpanel_admin_email: "admin@cyberpanel.net"`, `cyberpanel_admin_password: ""`, `cyberpanel_port: 8090`, `cyberpanel_open_firewall: false`, `cyberpanel_skip_conflict_check: false`.
+- **Tag pada `site.yml`:** `never`, `cyberpanel`.
+
 ---
 
 ## Cara Menjalankan & Memantau Feedback Terminal
@@ -291,12 +334,13 @@ ansible-playbook playbooks/22-firewall.yml -e "firewall_enable_web_ports=true fi
 Karena default seluruh layanan observabilitas hanya *bind* ke `127.0.0.1`, gunakan SSH tunnel dari mesin lokal:
 
 ```bash
-ssh -p 20022 -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 nafi@<SERVER_IP>
+ssh -p 20022 -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 -L 9443:127.0.0.1:9443 nafi@<SERVER_IP>
 ```
 
 Setelah tunnel aktif, buka:
-- **Grafana:** `http://127.0.0.1:3000`
+- **Grafana / Dokploy:** `http://127.0.0.1:3000`
 - **Prometheus:** `http://127.0.0.1:9090`
+- **Portainer CE (HTTPS):** `https://127.0.0.1:9443`
 
 ### Output & Self-Test Otomatis di Terminal
 `ansible.cfg` mengaktifkan `stdout_callback = yaml`, `profile_tasks`, dan `timer`. Seluruh 25 playbook menjalankan **Self-Test (`assert` + `debug`)** di akhir eksekusi sehingga hasil verifikasi tampil terstruktur di terminal:

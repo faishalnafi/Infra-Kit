@@ -1,0 +1,295 @@
+---
+- name: Stage 19 | Install & Configure Portainer CE (Standalone or Swarm)
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    # Pilihan mode: auto (deteksi Swarm aktif) | standalone | swarm
+    portainer_mode: "auto"
+    portainer_image: "portainer/portainer-ce:lts"
+    portainer_agent_image: "portainer/agent:lts"
+
+    # Default aman: bind ke loopback (akses via SSH tunnel / reverse proxy).
+    # Override ke "0.0.0.0" jika ingin diakses langsung dari jaringan.
+    portainer_bind_host: "127.0.0.1"
+    portainer_https_port: 9443
+    portainer_enable_edge: false
+    portainer_edge_port: 8000
+
+    # Set true untuk otomatis membuka port di firewall aktif (ufw/firewalld/nftables)
+    portainer_open_firewall: false
+
+  tasks:
+    # ==================================================================
+    # 1. VALIDASI PRASYARAT DOCKER & PENENTUAN MODE DEPLOYMENT
+    # ==================================================================
+    - name: Check if Docker CLI is installed
+      ansible.builtin.command: which docker
+      register: docker_bin_check
+      changed_when: false
+      failed_when: false
+
+    - name: Assert Docker Engine is installed before deploying Portainer
+      ansible.builtin.assert:
+        that:
+          - "docker_bin_check.rc == 0"
+        fail_msg: "GAGAL: Docker Engine belum terpasang! Jalankan playbooks/17-docker.yml terlebih dahulu."
+        success_msg: "Prasyarat terpenuhi: Docker Engine terdeteksi."
+
+    - name: Check current Docker Swarm state
+      ansible.builtin.command: "docker info --format '{{ '{{' }}.Swarm.LocalNodeState{{ '}}' }}'"
+      register: portainer_swarm_state
+      changed_when: false
+
+    - name: Check if this node is a Swarm manager
+      ansible.builtin.command: "docker info --format '{{ '{{' }}.Swarm.ControlAvailable{{ '}}' }}'"
+      register: portainer_swarm_control
+      changed_when: false
+
+    - name: Resolve effective Portainer deployment mode and check host
+      ansible.builtin.set_fact:
+        portainer_effective_mode: >-
+          {{
+            ('swarm' if (portainer_swarm_state.stdout | trim == 'active') else 'standalone')
+            if portainer_mode == 'auto'
+            else portainer_mode
+          }}
+        portainer_check_host: "{{ '127.0.0.1' if portainer_bind_host in ['0.0.0.0', '::', ''] else portainer_bind_host }}"
+
+    - name: Assert Portainer mode is valid and Swarm is active when swarm mode is chosen
+      ansible.builtin.assert:
+        that:
+          - "portainer_effective_mode in ['standalone', 'swarm']"
+          - "(portainer_effective_mode != 'swarm') or ((portainer_swarm_state.stdout | trim) == 'active')"
+        fail_msg: "GAGAL: Mode '{{ portainer_effective_mode }}' tidak valid atau Docker Swarm belum aktif."
+        success_msg: "Portainer akan dijalankan dalam mode '{{ portainer_effective_mode }}'."
+
+    # ==================================================================
+    # 2A. DEPLOY PORTAINER MODE STANDALONE
+    # ==================================================================
+    - name: Standalone | Create portainer_data Docker volume
+      ansible.builtin.command: docker volume create portainer_data
+      when: portainer_effective_mode == "standalone"
+      register: portainer_vol_cmd
+      changed_when: false
+
+    - name: Standalone | Check if portainer container already exists
+      ansible.builtin.command: docker inspect -f '{{ '{{' }}.State.Running{{ '}}' }}|{{ '{{' }}.Config.Image{{ '}}' }}' portainer
+      when: portainer_effective_mode == "standalone"
+      register: portainer_inspect
+      changed_when: false
+      failed_when: false
+
+    - name: Standalone | Pull Portainer CE image
+      ansible.builtin.command: "docker pull {{ portainer_image }}"
+      when:
+        - portainer_effective_mode == "standalone"
+        - portainer_inspect.rc != 0
+      changed_when: true
+
+    - name: Standalone | Deploy Portainer CE container
+      ansible.builtin.command: >-
+        docker run -d
+        --name portainer
+        --restart=always
+        -p {{ portainer_bind_host }}:{{ portainer_https_port }}:9443
+        {% if portainer_enable_edge | bool %}-p {{ portainer_bind_host }}:{{ portainer_edge_port }}:8000{% endif %}
+        -v /var/run/docker.sock:/var/run/docker.sock
+        -v portainer_data:/data
+        {{ portainer_image }}
+      when:
+        - portainer_effective_mode == "standalone"
+        - portainer_inspect.rc != 0
+      changed_when: true
+
+    - name: Standalone | Ensure existing portainer container is started
+      ansible.builtin.command: docker start portainer
+      when:
+        - portainer_effective_mode == "standalone"
+        - portainer_inspect.rc == 0
+        - "'true|' not in portainer_inspect.stdout"
+      changed_when: true
+
+    # ==================================================================
+    # 2B. DEPLOY PORTAINER MODE SWARM (STACK DI SWARM MANAGER)
+    # ==================================================================
+    - name: Swarm | Ensure /opt/infra-kit/portainer directory exists
+      ansible.builtin.file:
+        path: /opt/infra-kit/portainer
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+      when:
+        - portainer_effective_mode == "swarm"
+        - (portainer_swarm_control.stdout | trim) == "true"
+
+    - name: Swarm | Render Portainer Swarm stack file
+      ansible.builtin.copy:
+        dest: /opt/infra-kit/portainer/docker-stack.yml
+        owner: root
+        group: root
+        mode: "0640"
+        content: |
+          # Managed by Ansible (Infra-Kit)
+          services:
+            agent:
+              image: {{ portainer_agent_image }}
+              volumes:
+                - /var/run/docker.sock:/var/run/docker.sock
+                - /var/lib/docker/volumes:/var/lib/docker/volumes
+              networks:
+                - agent_network
+              deploy:
+                mode: global
+                placement:
+                  constraints:
+                    - node.platform.os == linux
+
+            portainer:
+              image: {{ portainer_image }}
+              command: -H tcp://tasks.agent:9001 --tlsskipverify
+              ports:
+                - "{{ portainer_https_port }}:9443"
+                {% if portainer_enable_edge | bool %}
+                - "{{ portainer_edge_port }}:8000"
+                {% endif %}
+              volumes:
+                - portainer_data:/data
+              networks:
+                - agent_network
+              deploy:
+                mode: replicated
+                replicas: 1
+                placement:
+                  constraints:
+                    - node.role == manager
+
+          networks:
+            agent_network:
+              driver: overlay
+              attachable: true
+
+          volumes:
+            portainer_data:
+      when:
+        - portainer_effective_mode == "swarm"
+        - (portainer_swarm_control.stdout | trim) == "true"
+      register: portainer_stack_file
+
+    - name: Swarm | Deploy Portainer stack on Swarm manager
+      ansible.builtin.command: docker stack deploy -c /opt/infra-kit/portainer/docker-stack.yml portainer
+      when:
+        - portainer_effective_mode == "swarm"
+        - (portainer_swarm_control.stdout | trim) == "true"
+      changed_when: true
+
+    # ==================================================================
+    # 3. KEAMANAN AKSES LOOPBACK / OPSIONAL FIREWALL
+    # ==================================================================
+    - name: Swarm Loopback Guard | Restrict external access to port {{ portainer_https_port }} when bound to 127.0.0.1
+      ansible.builtin.shell: |
+        if command -v iptables >/dev/null 2>&1; then
+          if iptables -L DOCKER-USER -n >/dev/null 2>&1; then
+            iptables -C DOCKER-USER ! -i lo -p tcp --dport {{ portainer_https_port }} -j DROP 2>/dev/null || \
+              iptables -I DOCKER-USER 1 ! -i lo -p tcp --dport {{ portainer_https_port }} -j DROP
+          fi
+          iptables -C INPUT ! -i lo -p tcp --dport {{ portainer_https_port }} -j DROP 2>/dev/null || \
+            iptables -I INPUT 1 ! -i lo -p tcp --dport {{ portainer_https_port }} -j DROP
+        fi
+      when:
+        - portainer_effective_mode == "swarm"
+        - portainer_bind_host == "127.0.0.1"
+        - not (portainer_open_firewall | bool)
+      changed_when: false
+      failed_when: false
+
+    - name: Remove loopback guard if portainer_open_firewall is enabled
+      ansible.builtin.shell: |
+        if command -v iptables >/dev/null 2>&1; then
+          iptables -D DOCKER-USER ! -i lo -p tcp --dport {{ portainer_https_port }} -j DROP 2>/dev/null || true
+          iptables -D INPUT ! -i lo -p tcp --dport {{ portainer_https_port }} -j DROP 2>/dev/null || true
+        fi
+      when: portainer_open_firewall | bool
+      changed_when: false
+      failed_when: false
+
+    - name: Build list of Portainer firewall TCP ports
+      ansible.builtin.set_fact:
+        portainer_fw_ports: >-
+          {{
+            ([portainer_https_port] + ([portainer_edge_port] if (portainer_enable_edge | bool) else []))
+            if (portainer_open_firewall | bool)
+            else []
+          }}
+
+    - name: UFW | Allow Portainer ports if UFW is active
+      ansible.builtin.shell: |
+        if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+          ufw allow {{ item }}/tcp
+        fi
+      loop: "{{ portainer_fw_ports }}"
+      when:
+        - (portainer_fw_ports | length) > 0
+        - ansible_os_family in ["Debian", "Archlinux"]
+      changed_when: false
+
+    - name: firewalld | Allow Portainer ports if firewalld is active
+      ansible.builtin.shell: |
+        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+          firewall-cmd --permanent --add-port={{ item }}/tcp
+          firewall-cmd --reload
+        fi
+      loop: "{{ portainer_fw_ports }}"
+      when:
+        - (portainer_fw_ports | length) > 0
+        - ansible_os_family in ["RedHat", "Suse"]
+      changed_when: false
+
+    - name: nftables | Allow Portainer ports in infra_kit_filter table
+      ansible.builtin.shell: |
+        if command -v nft >/dev/null 2>&1 && nft list table inet infra_kit_filter >/dev/null 2>&1; then
+          nft list table inet infra_kit_filter | grep -q "tcp dport {{ item }} accept" || \
+            nft add rule inet infra_kit_filter input tcp dport {{ item }} accept
+        fi
+      loop: "{{ portainer_fw_ports }}"
+      when:
+        - (portainer_fw_ports | length) > 0
+        - ansible_os_family in ["Alpine", "Gentoo"]
+      changed_when: false
+
+    # ==================================================================
+    # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test 1 | Check Portainer HTTPS status API (/api/system/status)
+      ansible.builtin.uri:
+        url: "https://{{ portainer_check_host }}:{{ portainer_https_port }}/api/system/status"
+        validate_certs: false
+        return_content: true
+        status_code: 200
+      when: (portainer_effective_mode == "standalone") or ((portainer_swarm_control.stdout | trim) == "true")
+      register: portainer_status_api
+      retries: 20
+      delay: 3
+      until: portainer_status_api.status == 200
+
+    - name: Test 2 | Assert Portainer API responds with HTTP 200
+      ansible.builtin.assert:
+        that:
+          - "portainer_status_api.status == 200"
+        fail_msg: "GAGAL: Portainer API belum merespons di https://{{ portainer_check_host }}:{{ portainer_https_port }}."
+        success_msg: "SUKSES: Portainer CE aktif dan merespons HTTP 200."
+      when: (portainer_effective_mode == "standalone") or ((portainer_swarm_control.stdout | trim) == "true")
+
+    - name: Self-Test Summary | Display Portainer report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[PORTAINER REPORT] Host          : {{ inventory_hostname }} ({{ ansible_os_family }})"
+          - "[PORTAINER REPORT] Mode          : {{ portainer_effective_mode | upper }}"
+          - "[PORTAINER REPORT] Image         : {{ portainer_image }}"
+          - "[PORTAINER REPORT] Version       : {{ portainer_status_api.json.Version | default('running') if (portainer_status_api is defined and portainer_status_api.json is defined) else 'agent-only worker' }}"
+          - "[PORTAINER REPORT] UI Listen     : https://{{ portainer_bind_host }}:{{ portainer_https_port }}"
+          - "[PORTAINER REPORT] Firewall Port : {{ (portainer_fw_ports | join(', ')) if ((portainer_fw_ports | length) > 0) else 'TIDAK DIUBAH (default bind aman)' }}"
+          - "=================================================================="

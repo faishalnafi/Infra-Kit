@@ -1,0 +1,200 @@
+---
+- name: Stage 20 | Install & Configure Dokploy (Docker Swarm PaaS)
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    # Set ke tag rilis spesifik (mis. "v0.31.13") atau "latest" untuk versi stabil terbaru
+    dokploy_version: "latest"
+    dokploy_advertise_addr: "{{ ansible_default_ipv4.address | default(ansible_host | default('127.0.0.1')) }}"
+    # Default aman: batasi akses panel port 3000 ke localhost (SSH tunnel / reverse proxy)
+    dokploy_bind_host: "127.0.0.1"
+    dokploy_port: 3000
+    # Set true untuk membuka port 3000, 80, dan 443 ke publik di firewall aktif
+    dokploy_open_firewall: false
+    dokploy_skip_conflict_check: false
+
+  tasks:
+    # ==================================================================
+    # 1. VALIDASI OS, STATUS INSTALASI & DETEKSI KONFLIK PORT
+    # ==================================================================
+    - name: Assert target OS family is supported by official Dokploy installer
+      ansible.builtin.assert:
+        that:
+          - "ansible_os_family in ['Debian', 'RedHat']"
+          - "ansible_architecture in ['x86_64', 'aarch64']"
+        fail_msg: "GAGAL: Dokploy resmi hanya mendukung OS family Debian/RedHat pada arsitektur x86_64 atau arm64."
+        success_msg: "OS dan arsitektur valid untuk Dokploy ({{ ansible_distribution }} / {{ ansible_architecture }})."
+
+    - name: Check if Dokploy Swarm service is already deployed
+      ansible.builtin.shell: |
+        if command -v docker >/dev/null 2>&1; then
+          docker service ls --format '{{ '{{' }}.Name{{ '}}' }}' 2>/dev/null | grep -x 'dokploy'
+        else
+          exit 1
+        fi
+      register: dokploy_existing_check
+      changed_when: false
+      failed_when: false
+
+    - name: Set Dokploy already installed fact
+      ansible.builtin.set_fact:
+        dokploy_already_installed: "{{ dokploy_existing_check.rc == 0 }}"
+
+    - name: Check for conflicting services on ports 80, 443, and {{ dokploy_port }}
+      ansible.builtin.shell: |
+        ss -lntp 2>/dev/null | grep -E ':(80|443|{{ dokploy_port }})\b' || true
+      when:
+        - not (dokploy_already_installed | bool)
+        - not (dokploy_skip_conflict_check | bool)
+      register: dokploy_port_conflicts
+      changed_when: false
+
+    - name: Assert ports 80, 443, and {{ dokploy_port }} are free before installing Dokploy
+      ansible.builtin.assert:
+        that:
+          - "(dokploy_port_conflicts.stdout | default('') | trim) == ''"
+        fail_msg: "GAGAL: Port 80, 443, atau {{ dokploy_port }} sudah dipakai layanan lain (mis. Grafana/Nginx/Apache): {{ dokploy_port_conflicts.stdout }}"
+        success_msg: "Port 80, 443, dan {{ dokploy_port }} tersedia untuk Dokploy."
+      when:
+        - not (dokploy_already_installed | bool)
+        - not (dokploy_skip_conflict_check | bool)
+
+    # ==================================================================
+    # 2. INSTALASI RESMI DOKPLOY (IDEMPOTEN)
+    # ==================================================================
+    - name: Debian Family | Ensure curl and ca-certificates are installed
+      ansible.builtin.apt:
+        name:
+          - curl
+          - ca-certificates
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when:
+        - not (dokploy_already_installed | bool)
+        - ansible_os_family == "Debian"
+
+    - name: RedHat Family | Ensure curl and ca-certificates are installed
+      ansible.builtin.package:
+        name:
+          - curl
+          - ca-certificates
+        state: present
+      when:
+        - not (dokploy_already_installed | bool)
+        - ansible_os_family == "RedHat"
+
+    - name: Download official Dokploy installation script
+      ansible.builtin.get_url:
+        url: "{{ 'https://dokploy.com/install.sh' if dokploy_version == 'latest' else ('https://github.com/Dokploy/dokploy/releases/download/' ~ dokploy_version ~ '/install.sh') }}"
+        dest: /tmp/dokploy-install.sh
+        mode: "0700"
+      when: not (dokploy_already_installed | bool)
+
+    - name: Run official Dokploy installer non-interactively
+      ansible.builtin.shell: "ADVERTISE_ADDR={{ dokploy_advertise_addr }} sh /tmp/dokploy-install.sh"
+      when: not (dokploy_already_installed | bool)
+      register: dokploy_install_run
+      changed_when: true
+
+    - name: Remove temporary Dokploy installer script
+      ansible.builtin.file:
+        path: /tmp/dokploy-install.sh
+        state: absent
+
+    # ==================================================================
+    # 3. PENGAMANAN AKSES LOOPBACK / OPSIONAL FIREWALL
+    # ==================================================================
+    - name: Swarm Loopback Guard | Block non-loopback traffic to port {{ dokploy_port }} when dokploy_bind_host is 127.0.0.1
+      ansible.builtin.shell: |
+        if command -v iptables >/dev/null 2>&1; then
+          if iptables -L DOCKER-USER -n >/dev/null 2>&1; then
+            iptables -C DOCKER-USER ! -i lo -p tcp --dport {{ dokploy_port }} -j DROP 2>/dev/null || \
+              iptables -I DOCKER-USER 1 ! -i lo -p tcp --dport {{ dokploy_port }} -j DROP
+          fi
+          iptables -C INPUT ! -i lo -p tcp --dport {{ dokploy_port }} -j DROP 2>/dev/null || \
+            iptables -I INPUT 1 ! -i lo -p tcp --dport {{ dokploy_port }} -j DROP
+        fi
+      when:
+        - dokploy_bind_host == "127.0.0.1"
+        - not (dokploy_open_firewall | bool)
+      changed_when: false
+      failed_when: false
+
+    - name: Remove loopback guard if dokploy_open_firewall is enabled
+      ansible.builtin.shell: |
+        if command -v iptables >/dev/null 2>&1; then
+          iptables -D DOCKER-USER ! -i lo -p tcp --dport {{ dokploy_port }} -j DROP 2>/dev/null || true
+          iptables -D INPUT ! -i lo -p tcp --dport {{ dokploy_port }} -j DROP 2>/dev/null || true
+        fi
+      when: dokploy_open_firewall | bool
+      changed_when: false
+      failed_when: false
+
+    - name: UFW | Allow Dokploy ports (80, 443, {{ dokploy_port }}) if UFW is active
+      ansible.builtin.shell: |
+        if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+          ufw allow {{ item }}/tcp
+        fi
+      loop:
+        - 80
+        - 443
+        - "{{ dokploy_port }}"
+      when:
+        - dokploy_open_firewall | bool
+        - ansible_os_family == "Debian"
+      changed_when: false
+
+    - name: firewalld | Allow Dokploy ports (80, 443, {{ dokploy_port }}) if firewalld is active
+      ansible.builtin.shell: |
+        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+          firewall-cmd --permanent --add-port={{ item }}/tcp
+          firewall-cmd --reload
+        fi
+      loop:
+        - 80
+        - 443
+        - "{{ dokploy_port }}"
+      when:
+        - dokploy_open_firewall | bool
+        - ansible_os_family == "RedHat"
+      changed_when: false
+
+    # ==================================================================
+    # 4. SELF-TEST & FEEDBACK LANGSUNG DI TERMINAL ANSIBLE
+    # ==================================================================
+    - name: Test 1 | Inspect Dokploy Swarm services
+      ansible.builtin.command: docker service ls --filter name=dokploy
+      register: dokploy_services_cmd
+      changed_when: false
+
+    - name: Test 2 | Check Dokploy web UI readiness on localhost
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ dokploy_port }}"
+        status_code: [200, 301, 302, 307]
+      register: dokploy_http_check
+      retries: 20
+      delay: 3
+      until: dokploy_http_check.status in [200, 301, 302, 307]
+
+    - name: Test 3 | Assert Dokploy Swarm services and HTTP endpoint are healthy
+      ansible.builtin.assert:
+        that:
+          - "'dokploy' in dokploy_services_cmd.stdout"
+          - "dokploy_http_check.status in [200, 301, 302, 307]"
+        fail_msg: "GAGAL: Dokploy belum aktif atau endpoint UI belum merespons."
+        success_msg: "SUKSES: Dokploy aktif dan merespons di port {{ dokploy_port }}."
+
+    - name: Self-Test Summary | Display Dokploy report in terminal
+      ansible.builtin.debug:
+        msg:
+          - "=================================================================="
+          - "[DOKPLOY REPORT] Host           : {{ inventory_hostname }} ({{ ansible_distribution }})"
+          - "[DOKPLOY REPORT] Advertise Addr : {{ dokploy_advertise_addr }}"
+          - "[DOKPLOY REPORT] UI Access      : http://{{ dokploy_bind_host }}:{{ dokploy_port }} (HTTP {{ dokploy_http_check.status }})"
+          - "[DOKPLOY REPORT] Firewall Ports : {{ ('80, 443, ' ~ (dokploy_port | string) ~ ' DIBUKA') if (dokploy_open_firewall | bool) else 'TIDAK DIUBAH (akses port 3000 dibatasi ke localhost/SSH tunnel)' }}"
+          - "[DOKPLOY REPORT] Swarm Services :"
+          - "{{ dokploy_services_cmd.stdout_lines }}"
+          - "=================================================================="
