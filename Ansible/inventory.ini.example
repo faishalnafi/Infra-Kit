@@ -16,7 +16,8 @@ redhat
 ansible_user=ubuntu
 ansible_ssh_private_key_file=~/.ssh/id_ed25519
 
-# Opsional: tentukan host khusus untuk Stage 13 (Prometheus) & Stage 14 (Grafana).
+# Opsional: tentukan host khusus untuk Stage 18 (Prometheus) & Stage 19 (Grafana).
+# Stage 17 (Node Exporter) tetap dipasang di seluruh host agar semua server terpantau.
 # Jika grup [monitoring] tidak didefinisikan atau dikosongkan, site.yml akan
 # memasang Prometheus & Grafana pada seluruh host yang ditargetkan.
 # [monitoring]

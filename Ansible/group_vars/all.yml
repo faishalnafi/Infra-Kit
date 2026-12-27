@@ -1,0 +1,66 @@
+---
+# Shared default variables across all modular Infra-Kit Ansible playbooks.
+# Override per environment/host via inventory, host_vars/, group_vars/, or -e.
+
+supported_os_families:
+  - Debian
+  - RedHat
+  - Suse
+  - Archlinux
+  - Alpine
+  - Gentoo
+
+# ------------------------------------------------------------------------------
+# Identity, Access & SSH
+# ------------------------------------------------------------------------------
+target_timezone: "Asia/Jakarta"
+primary_user: "nafi"
+primary_user_password: ""
+primary_user_ssh_pubkey: ""
+
+# Pengecualian user yang diizinkan login (user selain primary_user tidak dibuat otomatis).
+allowed_login_users:
+  - nafi
+  - siadmin
+  - hiadmin
+  - diadmin
+  - niadmin
+  - meadmin
+
+ssh_target_port: 20022
+ssh_max_auth_tries: 3
+ssh_login_grace_time: 30
+ssh_client_alive_interval: 300
+ssh_client_alive_count_max: 2
+ssh_allow_tcp_forwarding: "yes"
+ssh_password_authentication: "yes"
+
+# Pada eksekusi penuh site.yml, default tidak mengubah hostname VPS bawaan.
+# Override ke true (-e "site_manage_hostname=true") jika ingin sinkronisasi via site.yml.
+site_manage_hostname: false
+
+# ------------------------------------------------------------------------------
+# Observability Endpoints & Ports (default bind aman ke loopback)
+# ------------------------------------------------------------------------------
+prometheus_version: "3.13.7"
+prometheus_bind_host: "127.0.0.1"
+prometheus_port: 9090
+
+node_exporter_version: "1.13.1"
+node_exporter_bind_host: "127.0.0.1"
+node_exporter_port: 9100
+
+grafana_http_addr: "127.0.0.1"
+grafana_http_port: 3000
+grafana_prometheus_url: "http://127.0.0.1:{{ prometheus_port }}"
+
+# ------------------------------------------------------------------------------
+# Centralized Host Firewall (satu-satunya pengatur UFW / firewalld / nftables)
+# ------------------------------------------------------------------------------
+firewall_ssh_port: "{{ ssh_target_port }}"
+firewall_enable_web_ports: false
+firewall_open_prometheus: false
+firewall_open_node_exporter: false
+firewall_open_grafana: false
+firewall_extra_tcp_ports: []
+firewall_extra_udp_ports: []
