@@ -223,7 +223,13 @@ Akses melalui browser lokal:
 - **Portainer CE:** `https://127.0.0.1:9443`
 - **Nginx Proxy Manager (Admin UI):** `http://127.0.0.1:81`
 
-### 6. Pemantauan Hasil di Terminal
+### 6. Validasi Sintaks & Pemantauan Hasil di Terminal
+Sebelum menjalankan playbook ke server target, validasi sintaks terlebih dahulu dengan:
+
+```bash
+ansible-playbook site.yml --syntax-check
+```
+
 `ansible.cfg` mengaktifkan output YAML terstruktur beserta durasi tiap task (`profile_tasks`, `timer`). Setiap playbook mengakhiri eksekusi dengan *self-test* otomatis (`assert` + ringkasan `[<KOMPONEN> REPORT]`) untuk memastikan layanan dan konfigurasi benar-benar aktif.
 
 ---
